@@ -766,6 +766,9 @@ class Engine extends EventEmitter {
     // statt mit „zu wenig Speicher“ abzubrechen.
     const steps = [];
     if (this.llama.gpu) {
+      // Am schnellsten: das ganze Modell auf der Grafikkarte. Lieber etwas weniger Gedächtnis (mind. 8K)
+      // als Teile in den langsamen Arbeitsspeicher auszulagern (das halbiert die Geschwindigkeit).
+      if (!(loadEntry && loadEntry.size > 12e9)) steps.push({ label: 'gpu-voll', gpuLayers: 'max', ctxMin: Math.min(want, 8192) });
       steps.push({ label: 'auto', gpuLayers: { fitContext: { contextSize: want } } });
       if (totalLayers) for (const f of [0.85, 0.7, 0.55, 0.4, 0.25, 0.1]) steps.push({ label: Math.round(f * 100) + '%', gpuLayers: Math.max(1, Math.floor(totalLayers * f)) });
     }
@@ -784,7 +787,7 @@ class Engine extends EventEmitter {
             return;
           }
           const context = await model.createContext({
-            contextSize: { min: 2048, max: want },
+            contextSize: { min: step.ctxMin || 2048, max: want },
             failedCreationRemedy: { retries: 6, autoContextSizeShrink: 0.2 },
           });
           this.model = model;
@@ -806,7 +809,7 @@ class Engine extends EventEmitter {
     const onGpu = this.model.gpuLayers;
     const share = totalLayers ? Math.min(100, Math.round((onGpu / totalLayers) * 100)) : onGpu > 0 ? 100 : 0;
     let memNote = null;
-    const bigModel = loadEntry && loadEntry.upgrade; // läuft absichtlich teils im RAM
+    const bigModel = loadEntry && loadEntry.size > 12e9; // Profi-Modell läuft absichtlich teils im RAM
     if (this.llama.gpu && share < 100 && !bigModel) {
       memNote =
         share === 0
@@ -912,7 +915,7 @@ Nicht suchen bei: normalem Programmieren, Erklären von Grundlagen, Plaudern, Re
     return null;
   }
 
-  async _webContext(messages, onText, signal) {
+  async _webContext(messages, onText, signal, bot) {
     const last = messages[messages.length - 1];
     const ctx = (this.context && this.context.contextSize) || 4096;
     const budget = Math.max(1200, Math.min(9000, (ctx - 2500) * 2)); // Zeichen für Internet-Text
@@ -938,7 +941,11 @@ Nicht suchen bei: normalem Programmieren, Erklären von Grundlagen, Plaudern, Re
       let query = null;
       const forced = /\b(such|google|recherchier|im internet|im netz|online nach|web ?such|nachschauen|schau nach)/i.test(last.content);
       const codeHeavy = /```/.test(last.content) || last.content.length > 2500;
-      if (!urls.length && (forced || !codeHeavy)) {
+      // Beim Programmieren fast nie nötig – und die Vorab-Frage würde den Zwischenspeicher der KI leeren
+      // (dann müsste sie den ganzen Chat neu lesen). Nur bei Hinweisen auf aktuelle Infos fragen.
+      const codeBot = bot === 'code';
+      const maybeFresh = /\b(neueste|neuesten|aktuell|version|update|release|doku|dokumentation|documentation|api\b|bibliothek|library|framework|npm|pip|20\d\d|news|preis|was ist|wer ist|gibt es)/i.test(last.content);
+      if (!urls.length && (forced || (!codeHeavy && (!codeBot || maybeFresh)))) {
         query = await this._decideSearch(messages, signal);
         if (signal.aborted) return null;
       }
@@ -1048,6 +1055,7 @@ Nicht suchen bei: normalem Programmieren, Erklären von Grundlagen, Plaudern, Re
       if (process.env.FORGE_TEST_REPLY_FILE && /^[🔧🔁🔍]/u.test(q)) return fs.readFileSync(process.env.FORGE_TEST_REPLY_FILE, 'utf8');
       return null;
     })();
+    if (process.env.FORGE_TEST_LOG_REQ) fs.appendFileSync(process.env.FORGE_TEST_LOG_REQ, JSON.stringify({ bot, think, messages }) + '\n');
     if (testReply != null) {
       let reply = testReply;
       const th = /^<think>([\s\S]*?)<\/think>\s*/.exec(reply);
@@ -1069,7 +1077,7 @@ Nicht suchen bei: normalem Programmieren, Erklären von Grundlagen, Plaudern, Re
     let last = messages[messages.length - 1];
     // Internet: erst entscheiden, ob gesucht werden muss, dann Ergebnisse an die Frage hängen
     if (useWeb && !schema && !gbnf && last && last.role === 'user') {
-      const extra = await this._webContext(messages, onText, signal);
+      const extra = await this._webContext(messages, onText, signal, bot);
       if (signal.aborted) return { aborted: true };
       if (extra) last = { ...last, content: last.content + extra };
     }
@@ -1091,7 +1099,8 @@ Nicht suchen bei: normalem Programmieren, Erklären von Grundlagen, Plaudern, Re
     const thinks = !!(entry && entry.thinks);
     // Allrounder: nur bei „Gründlich“ kurz nachdenken, sonst sofort antworten
     const level = bot === 'chat' ? (think === 'deep' ? 'short' : 'off') : think;
-    const thoughtBudget = !thinks || grammar ? 0 : { off: 0, short: 700, deep: 2500 }[level] ?? 700;
+    // „mini“: automatische Reparaturen – der Fehler steht schon da, kurzes Nachdenken reicht
+    const thoughtBudget = !thinks || grammar ? 0 : { off: 0, mini: 250, short: 700, deep: 2500 }[level] ?? 700;
     const opts = {
       temperature,
       maxTokens: maxTokens || undefined,

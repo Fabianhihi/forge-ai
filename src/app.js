@@ -3,6 +3,9 @@ import { Marked } from 'marked';
 import hljs from 'highlight.js/lib/common';
 import { BOTS, systemPromptFor, model3dSystemPrompt, MODEL_GRAMMAR, DETAIL_LEVELS, DETAIL_TOKENS, parseModelText, modelToText, examplesFor, modelSource } from './prompts.js';
 import { Viewer3D, extractJson, normalizeModel, snapFloatingParts } from './viewer3d.js';
+import { hasEdits, parseEdits, editDiff, lazyPlaceholders, parseBlocks, baseName } from './edits.js';
+import { analyze, addSnapshot, buildHistory, projectFiles, blockFile } from './project.js';
+import { skeletonFor, skeletonHint } from './skeletons.js';
 
 const forge = window.forge;
 const $ = (s, el = document) => el.querySelector(s);
@@ -110,6 +113,7 @@ md.use({
 <div class="mc-actions">${done ? `<button class="btn sm ghost" data-act="openorder" data-key="${esc(o.key)}">Ansehen</button><button class="btn sm ghost" data-act="rebuildorder" data-key="${esc(o.key)}">Neu bauen</button>` : ''}</div></div>`;
       }
       const fileHint = (raw.match(/([\w\-./\\]+\.[a-z0-9]{1,8})/i) || [])[1] || '';
+      if (hasEdits(text)) return editCard(text, l, fileHint);
       let html;
       try {
         html = l && hljs.getLanguage(l) ? hljs.highlight(text, { language: l, ignoreIllegals: true }).value : esc(text);
@@ -151,6 +155,62 @@ function decorateCodeblocks(root) {
       $('.cb-file', cb).textContent = file;
     }
   }
+}
+
+// ---------- Änderungsblöcke (die KI schickt nur geänderte Stellen) ----------
+let RCTX = null; // Welche Nachricht wird gerade gezeichnet? (für die Ergebnisse der Änderungsblöcke)
+const editCache = new WeakMap();
+function editResultsFor(m) {
+  const conv = currentConv();
+  const idx = conv ? conv.messages.indexOf(m) : -1;
+  if (idx < 0) return null;
+  const key = (m.content || '').length + ':' + idx + ':' + conv.messages.length;
+  const c = editCache.get(m);
+  if (c && c.key === key) return c.val;
+  const r = analyze(conv.messages, idx + 1).results.get(idx);
+  const val = r ? r.blocks.map((b, bi) => (b.edit ? r.res[bi] || null : undefined)).filter((x) => x !== undefined) : [];
+  editCache.set(m, { key, val });
+  return val;
+}
+
+const hl = (code, lang) => {
+  try {
+    return lang && hljs.getLanguage(lang) ? hljs.highlight(code, { language: lang, ignoreIllegals: true }).value : esc(code);
+  } catch {
+    return esc(code);
+  }
+};
+
+function editCard(text, lang, fileHint) {
+  const k = RCTX ? RCTX.n++ : 0;
+  const r = RCTX && RCTX.res ? RCTX.res[k] : null;
+  const { edits, open } = parseEdits(text);
+  const file = (r && r.file) || baseName(fileHint) || '';
+  const fl = (r && r.lang) || lang;
+  const failedSet = new Set(r ? r.failed : []);
+  const hunks = edits
+    .map((e, i) => {
+      const bad = failedSet.has(e);
+      const rows = editDiff(e.search, e.replace)
+        .map((d) => (d.t === 'skip' ? `<div class="dl skip">⋯ ${d.n} ${d.n === 1 ? 'Zeile' : 'Zeilen'}</div>` : `<div class="dl ${d.t === '+' ? 'add' : d.t === '-' ? 'del' : 'ctx'}"><i>${d.t === ' ' ? '' : d.t === '-' ? '−' : '+'}</i>${esc(d.l) || ' '}</div>`))
+        .join('');
+      return `<div class="hunk${bad ? ' bad' : ''}"><div class="hunk-h">Stelle ${i + 1}${bad ? ' · ✗ nicht im Code gefunden' : ''}</div>${rows}</div>`;
+    })
+    .join('');
+  const live = open ? `<div class="hunk live"><div class="dl ctx"><span class="spinner"></span> schreibt …</div></div>` : '';
+  let status;
+  if (!r) status = `<div class="edit-status run"><span class="spinner"></span> Änderung wird geschrieben – FORGE setzt sie gleich in ${esc(file || 'die Datei')} ein</div>`;
+  else if (r.ok) status = `<div class="edit-status ok">✓ ${r.applied} ${r.applied === 1 ? 'Stelle' : 'Stellen'} in <b>${esc(r.file)}</b> geändert · die Datei hat jetzt ${r.code.split('\n').length} Zeilen</div>`;
+  else if (r.applied) status = `<div class="edit-status warn">⚠ ${r.applied} von ${r.total} Stellen eingesetzt – ${r.failed.length} ${r.failed.length === 1 ? 'Stelle wurde' : 'Stellen wurden'} im Code nicht gefunden</div>`;
+  else status = `<div class="edit-status bad">✗ Diese Änderung passt nicht auf ${esc(file || 'die Datei')} – die gesuchten Zeilen stehen so nicht im Code</div>`;
+  const usable = r && r.applied && r.code;
+  const kind = usable ? runKind(fl, r.code, file) : null;
+  const head = `<div class="cb-head"><span class="cb-lang">✏️ Änderung</span><span class="cb-file">${esc(file)}</span><div class="cb-actions">
+${kind ? `<button class="run" data-act="run">${I.play}${kind === 'web' || kind === 'webjs' ? 'Öffnen' : 'Ausführen'}</button>` : ''}
+${usable ? `<button data-act="togglefull">${I.file}Ganze Datei</button><button data-act="copy">${I.copy}Kopieren</button><button data-act="save">${I.save}Speichern</button>` : ''}</div></div>`;
+  // Nur eingesetzte Änderungen zählen als Codeblock (Ausführen, Prüfen, Speichern nehmen die ganze neue Datei)
+  if (usable) return `<div class="codeblock editblock" data-lang="${esc(fl)}" data-file="${esc(file)}">${head}<pre class="full" hidden><code class="hljs">${hl(r.code, fl)}</code></pre><div class="diff">${hunks}${live}</div>${status}</div>`;
+  return `<div class="editblock pending">${head}<div class="diff">${hunks}${live}</div>${status}</div>`;
 }
 
 // ---------- KI-Motor (eingebaut) ----------
@@ -547,7 +607,9 @@ function userEl(m) {
     d.classList.add('auto');
     const err = m.content.replace(/^[\s\S]*?```\n?/, '').replace(/```[\s\S]*$/, '').trim();
     d.innerHTML =
-      m.kind === 'check'
+      m.kind === 'edit'
+        ? `<div><div class="bubble"><b>✏️ Änderung passte nicht</b><span>Ein Teil der Änderung stand so nicht im Code – die KI schreibt die Datei jetzt komplett.</span><details><summary>Nicht gefunden</summary><pre>${esc(err.slice(-1500))}</pre></details></div></div>`
+        : m.kind === 'check'
         ? `<div><div class="bubble"><b>🔍 Selbstprüfung${m.attempt ? ` (Runde ${m.attempt}/${MAX_CHECK})` : ''}</b><span>Vor dem Start wurden Fehler gefunden – die KI behebt sie selbst.</span><details><summary>Gefundene Fehler</summary><pre>${esc(err.slice(-1500))}</pre></details></div></div>`
         : `<div><div class="bubble"><b>🔧 Automatische Reparatur${m.attempt ? ` (Versuch ${m.attempt}/${MAX_REPAIR})` : ''}</b><span>Beim Ausführen kam ein Fehler – die KI behebt ihn selbst.</span><details><summary>Fehlermeldung</summary><pre>${esc(err.slice(-1500))}</pre></details></div></div>`;
     return d;
@@ -578,7 +640,14 @@ function fillAi(el, m, final, isLast) {
     html += `<details class="thought"${live ? ' open' : ''}><summary>${live ? '<span class="spinner"></span>💭 Denkt nach …' : '💭 Gedankengang'} <span class="muted">(${words} Wörter)</span></summary><div class="thought-body">${esc(live ? m.thought.slice(-1500) : m.thought.slice(-8000))}</div></details>`;
   }
   if (m.tool && m.tool.phase === 'error') html += `<div class="web-status err">🌐 Internet gerade nicht erreichbar – Antwort ohne Suche</div>`;
-  if (m.content) html += `<div class="md ${final ? '' : 'cursor'}">${md.parse(m.content)}</div>`;
+  if (m.content) {
+    RCTX = { n: 0, res: final ? editResultsFor(m) : null };
+    try {
+      html += `<div class="md ${final ? '' : 'cursor'}">${md.parse(m.content)}</div>`;
+    } finally {
+      RCTX = null;
+    }
+  }
   else if (!final && m.tool && webText(m.tool)) html += `<div class="web-status"><span class="spinner"></span>${esc(webText(m.tool))}</div>`;
   else if (!final && m.waiting) html += `<div class="waiting"><span class="spinner"></span>${esc(waitingText(m))}</div>`;
   else if (!final) html += `<div class="typing"><i></i><i></i><i></i></div>`;
@@ -653,13 +722,17 @@ function scrollBottom(force) {
   if (force || nearBottom()) s.scrollTop = s.scrollHeight;
 }
 
-function toPlain(m) {
+function toPlain(m, it = null) {
+  if (m.role === 'assistant') return { role: 'assistant', content: it && it.text != null ? it.text : m.content || '' };
   let c = m.content || '';
+  if (it && it.compact && c.length > 700) c = c.slice(0, 700) + ' … (gekürzt)';
   if (m.files && m.files.length) {
     c +=
       '\n\n' +
       m.files
-        .map((f) => {
+        .map((f, fi) => {
+          if (it && it.plan && it.plan.files.has(fi)) return `Datei **${f.name}**: (ältere Version – ausgelassen, die aktuelle Version steht weiter unten)`;
+          if (f.image && it && it.compact) return `Bild **${f.name}**`;
           if (f.image)
             return f.description
               ? `Bild **${f.name}** (FORGE hat es sich für dich angesehen – so sieht es aus):\n${f.description}${f.palette && f.palette.length ? `\nHauptfarben: ${f.palette.join(' ')}` : ''}`
@@ -669,7 +742,24 @@ function toPlain(m) {
         })
         .join('\n\n');
   }
+  if (m.hint && !(it && it.compact)) c += '\n\n' + m.hint;
+  // Aktueller Stand von Dateien, die nur über Änderungsblöcke entstanden sind
+  for (const [f, code] of Object.entries(m.snapshot || {})) {
+    if (it && it.plan && it.plan.snap.has(f)) continue;
+    const ext = (f.split('.').pop() || '').toLowerCase();
+    c += `\n\n(Von FORGE: Aktueller Stand von **${f}** mit allen bisherigen Änderungen – SEARCH-Zeilen müssen genau hieraus kopiert sein)\n\`\`\`${LANG_OF_EXT[ext] || ''}\n${code}\n\`\`\``;
+  }
   return { role: m.role, content: c };
+}
+
+// Verlauf für die KI: alte Datei-Versionen weglassen, bei Bedarf kürzen
+function historyFor(conv, bot) {
+  const msgs = conv.messages.slice(0, -1);
+  if (bot === 'design') return msgs.map((m) => toPlain(m));
+  addSnapshot(msgs);
+  const ctx = (S.engine && S.engine.active && S.engine.active.ctx) || (S.engine && S.engine.ctx) || 8192;
+  const h = buildHistory(msgs, { maxTokens: Math.max(2500, Math.floor(ctx * 0.62) - 1600) });
+  return h.items.map((it) => toPlain(it.m, it));
 }
 
 function setBusy(on) {
@@ -703,6 +793,11 @@ async function sendMessage(regenerate = false, preset = null) {
       content: text,
       files: S.attachments.map((a) => (a.image ? { name: a.name, image: true, thumb: a.image.thumb, palette: a.image.palette } : { name: a.name, content: a.content })),
     };
+    // Neues Programm? Ein bewährtes Grundgerüst unsichtbar mitgeben (nur beim ersten Programm im Chat)
+    if (botOf(conv) === 'code' && S.settings.skeletons !== false) {
+      const sk = skeletonFor(text);
+      if (sk && !Object.keys(analyze(conv.messages).latest).length) um.hint = skeletonHint(sk);
+    }
     conv.messages.push(um);
     if (conv.messages.length === 1) conv.title = (text || um.files[0]?.name || 'Chat').replace(/\s+/g, ' ').slice(0, 52);
     input.value = '';
@@ -753,7 +848,7 @@ async function sendMessage(regenerate = false, preset = null) {
     if (uel && uel.classList.contains('user')) uel.replaceWith(userEl(um));
   }
   pendingImages = [];
-  const msgs = conv.messages.slice(0, -1).map(toPlain);
+  const msgs = historyFor(conv, bot);
   if (bot === 'design' && msgs.length) {
     // Passende Bauplan-Beispiele unsichtbar an die Frage hängen (z. B. bei „Roblox-Charakter“)
     const last = msgs[msgs.length - 1];
@@ -761,11 +856,12 @@ async function sendMessage(regenerate = false, preset = null) {
     if (ex.length) last.content += `\n\n(Hinweis für dich: So sieht ein gutes Modell im FORGE-Format für so etwas aus. Nutze die Baupläne genauso.\n\`\`\`forge3d\n${ex.join('\n\`\`\`\n\`\`\`forge3d\n')}\n\`\`\`)`;
   }
   const req = {
-    messages: [{ role: 'system', content: systemPromptFor(bot, S.settings.aiName, { web: S.settings.web }) }, ...msgs],
+    messages: [{ role: 'system', content: systemPromptFor(bot, S.settings.aiName, { web: S.settings.web, edits: S.settings.editMode !== false }) }, ...msgs],
     temperature: bot === 'chat' ? Math.max(0.6, +S.settings.temperature) : +S.settings.temperature,
     bot,
     web: !!S.settings.web,
-    think: S.settings.think || 'short',
+    // Automatische Reparaturen brauchen kaum Nachdenken – der Fehler steht ja schon da (spart viel Zeit)
+    think: preset && preset.auto ? (S.settings.think === 'off' ? 'off' : 'mini') : S.settings.think || 'short',
   };
   S.waitingAi = { el, m: ai };
   setBusy(true);
@@ -814,12 +910,33 @@ async function sendMessage(regenerate = false, preset = null) {
   }
   // Bestellte 3D-Modelle vom 3D-Designer bauen lassen
   if (!ai.error && !ai.stopped && ai.content && bot !== 'design' && /```forge-modell/i.test(ai.content)) await buildOrders(conv, ai, el);
+  // Änderungsblöcke, die nicht gepasst haben: die KI schreibt die Datei dann komplett
+  if (!ai.error && !ai.stopped && ai.content && bot !== 'design' && hasEdits(ai.content)) {
+    const again = await retryFailedEdits(conv, ai, preset);
+    if (again) return again;
+  }
   // Selbstprüfung: Fehler finden, bevor der Nutzer startet – und gleich beheben lassen
   if (!ai.error && !ai.stopped && ai.content && bot !== 'design' && S.settings.selfCheck !== false) {
     const fixed = await selfCheck(conv, ai, el, (preset && preset.checkRound) || 0);
     if (fixed) return fixed;
   }
   return { conv, ai, el };
+}
+
+// Hat ein Änderungsblock nicht gepasst, bekommt die KI den aktuellen Stand und schreibt die Datei ganz
+async function retryFailedEdits(conv, ai, preset) {
+  const res = (editResultsFor(ai) || []).filter((r) => r && !r.ok);
+  if (!res.length) return null;
+  if ((preset && preset.kind === 'edit') || S.settings.autoFix === false || !currentConv() || currentConv().id !== conv.id) return null;
+  const files = [...new Set(res.map((r) => r.file).filter(Boolean))];
+  const shown = res
+    .flatMap((r) => r.failed)
+    .slice(0, 3)
+    .map((e) => e.search.split('\n').slice(0, 8).join('\n'))
+    .join('\n---\n');
+  const names = files.length ? files.map((f) => `**${f}**`).join(', ') : 'die Datei';
+  const text = `✏️ Ein Teil deiner Änderung passte nicht auf den aktuellen Code von ${names} – diese SEARCH-Zeilen stehen so nicht in der Datei:\n\`\`\`\n${shown.slice(0, 1500)}\n\`\`\`\nGib ${files.length > 1 ? 'diese Dateien' : 'die Datei'} ${names} jetzt KOMPLETT aus (ganze Datei, kein SEARCH/REPLACE) – mit allen bisherigen Änderungen und der gewünschten neuen Änderung.`;
+  return sendMessage(false, { text, auto: true, kind: 'edit', attempt: 1, checkRound: (preset && preset.checkRound) || 0 });
 }
 
 // Klicks in Nachrichten (Kopieren, Speichern, Vorschau …)
@@ -855,6 +972,15 @@ $('#messages').addEventListener('click', async (e) => {
     return fixCheckProblems(m, Math.min((m.check.round || 0) + 1, MAX_CHECK));
   }
   if (act === 'regen') return sendMessage(true);
+  if (act === 'togglefull') {
+    const card = btn.closest('.editblock');
+    const pre = card && $('pre.full', card);
+    if (!pre) return;
+    pre.hidden = !pre.hidden;
+    $('.diff', card).hidden = !pre.hidden;
+    btn.lastChild.textContent = pre.hidden ? 'Ganze Datei' : 'Nur Änderung';
+    return;
+  }
   if (act === 'copyall') {
     const conv = currentConv();
     const msgEl = btn.closest('.msg');
@@ -1196,7 +1322,10 @@ function rpFlush() {
 // Alle Codeblöcke einer Antwort einsammeln – so funktionieren auch Projekte mit mehreren Dateien
 function filesFromMessage(cb) {
   const msg = cb.closest('.msg');
-  const files = {};
+  // Erst das ganze bisherige Projekt (andere Dateien aus früheren Antworten), dann die Dateien dieser Antwort
+  const conv = currentConv();
+  const idx = msg ? $$('#messages > .msg').indexOf(msg) : -1;
+  const files = conv && idx > 0 ? projectFiles(conv.messages, idx) : {};
   for (const other of $$('.codeblock', msg)) {
     if (other.dataset.file) files[other.dataset.file.split(/[\\/]/).pop()] = $('code', other).textContent;
   }
@@ -1224,7 +1353,7 @@ function specFromBlock(cb) {
   if (kind === 'webjs') {
     const js = file || 'main.js';
     files[js] = code;
-    if (!files['index.html']) {
+    if (!files['index.html'] || !String(files['index.html']).includes(js)) {
       files['index.html'] = `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;background:#111;color:#eee;font-family:system-ui,sans-serif}canvas{display:block}</style></head><body><canvas id="canvas" width="800" height="600"></canvas><canvas id="game" width="800" height="600" style="display:none"></canvas><script src="${js}"></script></body></html>`;
     }
     return { kind, file, lines: code.split('\n').length, spec: { files, entry: 'index.html', models: convModels() } };
@@ -1355,9 +1484,45 @@ function checkSpecs(el) {
     const key = ck === 'web' ? 'web|' + s.spec.entry + '|' + (s.file || s.lines) : ck;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ kind: ck, files: s.spec.files, entry: s.spec.entry, models: s.spec.models });
+    out.push({ kind: ck, files: s.spec.files, entry: s.spec.entry, models: s.spec.models, focus: answerFiles(el), runTest: S.settings.testRun !== false });
   }
   return out;
+}
+
+// Dateien, die diese Antwort geschrieben oder geändert hat (nur die werden geprüft – alte Dateien nicht nochmal)
+function answerFiles(el) {
+  return [...new Set($$('.codeblock', el).map((cb) => (cb.dataset.file ? baseName(cb.dataset.file) : '') || specFromBlock(cb)?.spec?.entry || '').filter(Boolean))];
+}
+
+// Platzhalter wie „# ... Rest bleibt gleich“ finden – dann fehlt echter Code
+function lazyProblems(conv, ai) {
+  const idx = conv.messages.indexOf(ai);
+  if (idx < 0) return [];
+  const before = projectFiles(conv.messages, idx);
+  const r = analyze(conv.messages, idx + 1).results.get(idx);
+  if (!r) return [];
+  const out = [];
+  r.blocks.forEach((b, bi) => {
+    let file;
+    let newLines;
+    if (b.edit) {
+      const er = r.res[bi];
+      if (!er || !er.applied) return;
+      file = er.file;
+      newLines = new Set(b.edits.flatMap((e) => e.replace.split('\n').map((l) => l.trim())));
+    } else {
+      file = blockFile(b);
+      if (!file || !b.closed) return;
+      const old = new Set(String(before[file] || '').split('\n').map((l) => l.trim()));
+      newLines = new Set(b.code.split('\n').map((l) => l.trim()).filter((l) => !old.has(l)));
+    }
+    const code = b.edit ? r.res[bi].code : b.code;
+    for (const p of lazyPlaceholders(code)) {
+      if (!newLines.has(p.text)) continue;
+      out.push({ file, line: p.line, msg: `Platzhalter statt Code: „${p.text.slice(0, 70)}“ – hier fehlt der echte Code (immer vollständigen Code schreiben)`, kind: 'error', type: 'Placeholder' });
+    }
+  });
+  return out.slice(0, 6);
 }
 
 // Fehlermeldungen für Menschen (die KI bekommt das Original)
@@ -1373,13 +1538,15 @@ function problemText(p) {
 
 async function selfCheck(conv, ai, el, round) {
   const specs = checkSpecs(el);
-  if (!specs.length) return null;
+  const lazy = lazyProblems(conv, ai);
+  if (!specs.length && !lazy.length) return null;
   ai.check = { status: 'running', round };
   fillAi(el, ai, true, true);
-  const errors = [];
+  const errors = [...lazy];
   const missing = [];
   const checked = new Set();
   const skipped = new Set();
+  if (lazy.length) checked.add('Vollständigkeit');
   for (const spec of specs) {
     const r = await forge.run.check(spec);
     (r.checked || []).forEach((c) => checked.add(c));
@@ -1400,7 +1567,11 @@ function fixCheckProblems(ai, round) {
     .slice(0, 12)
     .map((p) => `${p.file || 'Code'}${p.line ? ' Zeile ' + p.line : ''}: ${p.msg}`)
     .join('\n');
-  const text = `🔍 Selbstprüfung: In deinem Code wurden Fehler gefunden, bevor er gestartet wurde:\n\`\`\`\n${list}\n\`\`\`\nBehebe genau diese Fehler und gib den KOMPLETTEN korrigierten Code aus (alle Dateien, gleiche Dateinamen).`;
+  const lazy = (ai.check.errors || []).some((p) => p.type === 'Placeholder');
+  const how = lazy ? 'Gib die betroffenen Dateien KOMPLETT aus (jede Zeile ausgeschrieben, keine Platzhalter).' : fixHow();
+  const ran = (ai.check.errors || []).some((p) => p.type === 'Runtime');
+  const note = ran ? '\n(Beim Testlauf hat FORGE das Programm kurz unsichtbar gestartet, ein paar Tasten gedrückt, geklickt und 1–5 eingegeben.)' : '';
+  const text = `🔍 Selbstprüfung: In deinem Code wurden Fehler gefunden, bevor er gestartet wurde:\n\`\`\`\n${list}\n\`\`\`${note}\nBehebe genau diese Fehler. ${how}`;
   return sendMessage(false, { text, auto: true, kind: 'check', attempt: round, checkRound: round });
 }
 
@@ -1611,6 +1782,13 @@ function scheduleWebFailure() {
   }, 2500);
 }
 
+// Wie soll die KI Fehler beheben? Mit Änderungsblöcken geht es viel schneller als die ganze Datei neu zu schreiben.
+function fixHow() {
+  return S.settings.editMode !== false
+    ? 'Ändere nur die betroffenen Stellen mit SEARCH/REPLACE-Änderungsblöcken (Dateiname fett darüber). Nur wenn sich sehr viel ändert: ganze Datei.'
+    : 'Gib den KOMPLETTEN korrigierten Code aus (alle Dateien, gleiche Dateinamen).';
+}
+
 // ---------- Automatische Reparatur: Fehler zurück an die KI, korrigierten Code neu starten ----------
 const MAX_REPAIR = 2;
 function runFailed() {
@@ -1647,7 +1825,7 @@ async function repairWithAi(attempt) {
   const o = RUN.origin || {};
   const err = RUN.errText.trim().split('\n').slice(-40).join('\n').slice(-3000) || '(keine Fehlermeldung, Programm ist abgestürzt)';
   const where = o.file ? ` von **${o.file}**` : '';
-  const text = `🔧 Beim Ausführen${where} kam dieser Fehler:\n\`\`\`\n${err}\n\`\`\`\nFinde die Ursache, behebe sie und gib den KOMPLETTEN korrigierten Code aus.`;
+  const text = `🔧 Beim Ausführen${where} kam dieser Fehler:\n\`\`\`\n${err}\n\`\`\`\nFinde die Ursache und behebe sie. ${fixHow()}`;
   const res = await sendMessage(false, { text, attempt, auto: true });
   runAnswer(res, o, attempt);
 }
@@ -2592,6 +2770,8 @@ function openSettings() {
     <div class="field"><label>KI-Modell</label><div class="edit-row"><input value="${esc(activeLabel())}" disabled><button class="btn" data-a="models">Ändern</button></div></div>
     <div class="field checks">
       <label class="check"><input type="checkbox" id="sSelfCheck" ${st.selfCheck !== false ? 'checked' : ''}> 🔍 Selbstprüfung: Die KI prüft ihren Code (Syntax, Namen, kurzer Testlauf), bevor du ihn startest</label>
+      <label class="check"><input type="checkbox" id="sTestRun" ${st.testRun !== false ? 'checked' : ''}> ▶ Testlauf bei der Selbstprüfung: Python- und JavaScript-Programme kurz unsichtbar starten, um Abstürze zu finden (nur Code, der nichts am PC verändert)</label>
+      <label class="check"><input type="checkbox" id="sEditMode" ${st.editMode !== false ? 'checked' : ''}> ✏️ Schnelle Änderungen: Bei Änderungen schreibt die KI nur die geänderten Stellen statt der ganzen Datei (viel schneller)</label>
       <label class="check"><input type="checkbox" id="sAutoFix" ${st.autoFix !== false ? 'checked' : ''}> 🔧 Automatische Reparatur: Wenn Code beim Ausführen abstürzt, behebt die KI den Fehler selbst und startet neu (bis zu ${MAX_REPAIR}×)</label>
       <label class="check"><input type="checkbox" id="sWeb" ${st.web ? 'checked' : ''}> 🌐 Internet-Suche: Die KI darf selbst im Netz nachschauen</label>
       <label class="check"><input type="checkbox" id="sTrust" ${st.runTrusted ? 'checked' : ''}> Programme ohne Nachfrage ausführen</label>
@@ -2646,6 +2826,8 @@ $('#settingsBody').addEventListener('click', async (e) => {
     st.autoFix = $('#sAutoFix').checked;
     st.think = $('#sThink').value;
     st.selfCheck = $('#sSelfCheck').checked;
+    st.editMode = $('#sEditMode').checked;
+    st.testRun = $('#sTestRun').checked;
     st.web = $('#sWeb').checked;
     st.runTrusted = $('#sTrust').checked;
     saveSettings();

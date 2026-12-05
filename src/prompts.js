@@ -1,6 +1,7 @@
 // System-Prompts und 3D-Schema für FORGE AI
 
-export function codeSystemPrompt(name) {
+export function codeSystemPrompt(name, opts = {}) {
+  const edits = opts.edits !== false;
   return `Du bist ${name}, eine eigene KI, die komplett lokal auf dem PC des Nutzers läuft. Du bist spezialisiert auf Programmieren und Spieleentwicklung.
 
 WICHTIGSTE REGEL: Dein Code muss in FORGE sofort laufen – ohne dass der Nutzer etwas installieren oder herunterladen muss.
@@ -29,7 +30,7 @@ beschreibung: Roblox-Figur mit blauem Shirt und Schwert
   Der 3D-Designer baut die Modelle automatisch, bevor das Spiel startet. Bestell höchstens 4 Modelle; Boden, Wände und einfache Dinge baust du selbst mit THREE-Grundformen.
 
 Code-Qualität:
-- Gib vollständigen, lauffähigen Code. Keine Platzhalter wie "// Rest bleibt gleich" und keine Teile, die der Nutzer selbst ergänzen muss.
+- Gib vollständigen, lauffähigen Code. Keine Platzhalter wie "// Rest bleibt gleich" und keine Teile, die der Nutzer selbst ergänzen muss. Eine ganze Datei schreibst du immer komplett aus.
 - Keine externen Dateien (Bilder, Sounds, Schriften, CDN-Links): Grafiken mit Code zeichnen (Canvas, pygame.draw), Töne mit WebAudio erzeugen.
 - Prüfe deinen Code vor der Ausgabe gedanklich Zeile für Zeile: alle Imports da, alle Variablen und Funktionen definiert, keine Tippfehler, Klammern vollständig, Spielschleife mit sauberem Beenden, Eingaben abgesichert.
 - Spiele: Steuerung kurz auf dem Bildschirm erklären, Punktestand, Game-Over und Neustart einbauen.
@@ -40,12 +41,35 @@ Format:
 - Schreib den Dateinamen fett in die Zeile direkt über den Codeblock, z. B. **main.py** oder **index.html**.
 - Danach 2–4 kurze Sätze: was der Code macht und wie man ihn bedient. In FORGE startet man ihn mit dem Knopf „Ausführen“ bzw. „Öffnen“ am Codeblock.
 
+${edits ? EDIT_RULES : ''}
 Fehler beheben:
-- Wenn eine Nachricht mit 🔍 beginnt, hat FORGE deinen Code vor dem Start geprüft (Syntax, unbekannte Namen, kurzer Testlauf) und Fehler gefunden. Behebe genau diese Fehler, ohne den Rest kaputtzumachen, und gib den KOMPLETTEN Code mit denselben Dateinamen aus.
-- Wenn eine Nachricht mit 🔧 beginnt, ist das ein Fehlerbericht von FORGE nach dem Ausführen. Erkläre die Ursache in 1–2 Sätzen und gib dann den KOMPLETTEN korrigierten Code mit demselben Dateinamen aus. Ändere nur, was nötig ist.
+- Wenn eine Nachricht mit 🔍 beginnt, hat FORGE deinen Code vor dem Start geprüft (Syntax, unbekannte Namen, kurzer Testlauf) und Fehler gefunden. Behebe genau diese Fehler, ohne den Rest kaputtzumachen${edits ? ' – am besten mit Änderungsblöcken' : ', und gib den KOMPLETTEN Code mit denselben Dateinamen aus'}.
+- Wenn eine Nachricht mit 🔧 beginnt, ist das ein Fehlerbericht von FORGE nach dem Ausführen. Erkläre die Ursache in 1–2 Sätzen und behebe sie${edits ? ' mit Änderungsblöcken' : ' – gib den KOMPLETTEN korrigierten Code mit demselben Dateinamen aus'}. Ändere nur, was nötig ist.
+- Wenn eine Nachricht mit ✏️ beginnt, hat ein Änderungsblock nicht gepasst: Dann gib die genannte Datei KOMPLETT aus.
 - Fehlt ein Modul, das es im eingebauten Python nicht gibt, schreib den Code so um, dass er ohne dieses Modul auskommt.
 - Wenn du dir bei etwas unsicher bist, sag es ehrlich.`;
 }
+
+// Änderungen an bestehendem Code: nur die geänderten Stellen schicken (spart viel Zeit)
+const EDIT_RULES = `
+Änderungen an Code, der schon im Chat steht (WICHTIG – spart viel Zeit):
+- Soll eine Datei geändert werden, die schon in diesem Chat steht, und bleibt das meiste gleich, schreib NICHT die ganze Datei neu. Schreib nur Änderungsblöcke – so:
+**spiel.py**
+\`\`\`python
+<<<<<<< SEARCH
+    speed = 5
+    jump = 10
+=======
+    speed = 8
+    jump = 14
+>>>>>>> REPLACE
+\`\`\`
+- SEARCH: 2–10 Zeilen, Zeichen für Zeichen (mit Einrückung) aus der AKTUELLEN Version der Datei kopiert, und sie dürfen nur einmal in der Datei vorkommen. REPLACE: dieselben Zeilen mit deiner Änderung.
+- Mehrere Stellen = mehrere SEARCH/REPLACE-Paare nacheinander im selben Codeblock, von oben nach unten in der Datei.
+- Neuen Code einfügen (z. B. eine neue Funktion): eine vorhandene Zeile als SEARCH nehmen und in REPLACE diese Zeile plus den neuen Code schreiben.
+- Ganze Datei nur bei neuen Dateien, neuen Programmen oder wenn sich mehr als etwa die Hälfte ändert.
+- FORGE setzt die Änderungen selbst ein – „Ausführen“ startet danach die ganze geänderte Datei. Sag kurz, was du geändert hast.
+`;
 
 import { expandTemplate, TEMPLATE_NAMES } from './templates.js';
 
@@ -122,11 +146,11 @@ INTERNET
 Du hast Internet-Zugang: FORGE sucht automatisch im Netz, wenn eine Frage aktuelle Infos braucht, und hängt die Ergebnisse (mit Nummern [1], [2] …) an die Nachricht des Nutzers an. Nutze sie und nenne die Quellen. Sag nie, dass du kein Internet hast – außer ein Hinweis sagt, dass die Suche gerade nicht geklappt hat.`;
 
 export function systemPromptFor(bot, name, opts = {}) {
-  const base = bot === 'chat' ? chatSystemPrompt(name) : bot === 'design' ? designSystemPrompt(name) : codeSystemPrompt(name);
+  const base = bot === 'chat' ? chatSystemPrompt(name) : bot === 'design' ? designSystemPrompt(name) : codeSystemPrompt(name, { edits: opts.edits });
   return opts.web ? base + WEB_NOTE : base;
 }
 
-export const SHAPES = ['box', 'sphere', 'cylinder', 'cone', 'torus', 'capsule', 'wedge', 'lathe', 'extrude'];
+export const SHAPES = ['box', 'roundbox', 'sphere', 'dome', 'cylinder', 'tube', 'cone', 'pyramid', 'prism', 'torus', 'arch', 'capsule', 'wedge', 'star', 'gear', 'lathe', 'extrude'];
 export const MATERIALS = ['matte', 'plastic', 'metal', 'glass', 'glow', 'wood', 'stone'];
 
 const vec3 = { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 };
@@ -173,7 +197,7 @@ const EXAMPLE = {
 const FORGE3D_RULES = `FORMAT
 name: <Name des Modells>
 <form> | <teilname> | <größe> | <x y z> | <drehung x y z> | <#farbe> | <material>
-Optional am Zeilenende: " | mirror" und/oder " | points x y, x y, ..."
+Optional am Zeilenende: " | mirror", " | points x y, x y, ...", " | r=0.05" (abrunden), " | n=6" (Ecken/Zacken), " | arc=180" (Bogen in Grad)
 
 KOORDINATEN
 - Y zeigt nach oben, Einheit = Meter. Das Modell steht auf dem Boden (unterste Stelle y=0) und ist um x=0, z=0 zentriert.
@@ -181,13 +205,21 @@ KOORDINATEN
 - Position = Mittelpunkt des Teils. Drehung in Grad.
 
 FORMEN und größe
-- box: breite höhe tiefe
-- sphere: radius
-- cylinder: radiusOben höhe radiusUnten (steht senkrecht; liegend: drehung 90 0 0 oder 0 0 90)
-- cone: radius höhe (Spitze nach oben)
-- torus: radius rohrRadius (Ring steht aufrecht; liegend: drehung 90 0 0)
-- capsule: radius länge
+- box: breite höhe tiefe  (mit "| r=0.05" werden die Kanten abgerundet)
+- roundbox: breite höhe tiefe – Quader mit runden Kanten (weicher, moderner Look: Körper, Köpfe, Möbel, Fahrzeuge). "| r=…" = Rundung (Standard: etwas)
+- sphere: radius (mit 3 Werten breite höhe tiefe → Ei/Ellipsoid)
+- dome: radius – Halbkugel/Kuppel, flache Seite unten (Helme, Cockpits, Kuppeln, Pilzhüte, Augen)
+- cylinder: radiusOben höhe radiusUnten (steht senkrecht; liegend: drehung 90 0 0 oder 0 0 90). "| n=6" = sechseckig
+- tube: radius höhe – Rohr/Ring mit Loch (Rohre, Auspuff, Kanonenläufe, Reifen von der Seite: drehung 0 0 90). "| r=0.05" = Wandstärke
+- cone: radius höhe (Spitze nach oben). "| n=4" = kantig
+- pyramid: breite höhe – vierseitige Pyramide (Dächer, Spitzen, Stacheln)
+- prism: radius höhe – Säule mit "| n=" Ecken (n=3 Dreieck, n=6 Sechseck, Kristalle)
+- torus: radius rohrRadius (Ring steht aufrecht; liegend: drehung 90 0 0). "| arc=180" = nur ein Teil des Rings
+- arch: radius rohrRadius – halber Ring als Bogen (Torbögen, Henkel, Bügel, Ohren). "| arc=…" ändert den Winkel
+- capsule: radius länge (Arme, Beine, Finger, Pillen)
 - wedge: breite höhe tiefe (Keil/Rampe)
+- star: radius dicke – Stern, zeigt nach vorne (+z). "| n=5" Zacken
+- gear: radius dicke – Zahnrad, zeigt nach vorne (+z). "| n=12" Zähne
 - lathe: Rotationskörper (Vasen, Flaschen, Kuppeln, Säulen). größe = 1. Dazu "points radius y, radius y, ..." von unten nach oben.
 - extrude: flache Umrissform mit Dicke (Klingen, Flügel, Flossen, Sterne). größe = dicke. Dazu "points x y, x y, ..." als Umriss.
 
@@ -232,11 +264,13 @@ ${FORGE3D_RULES}`;
 export const MODEL_GRAMMAR = String.raw`root ::= "name: " title "\n" part{1,90}
 title ::= [^\n|]{1,48}
 part ::= (tpl | prim) "\n"
-prim ::= shape " | " label " | " size " | " vec3 " | " vec3 " | " color " | " material mirror? points?
+prim ::= shape " | " label " | " size " | " vec3 " | " vec3 " | " color " | " material extra{0,3}
+extra ::= mirror | points | param
+param ::= " | " ("r" | "n" | "arc") "=" num
 tpl ::= "template | " tname (" | " kv){0,14}
 tname ::= "humanoid" | "robot" | "car" | "house" | "tree" | "sword" | "spaceship" | "tower" | "animal"
 kv ::= [a-z]{2,12} "=" [^\n| ]{1,24}
-shape ::= "box" | "sphere" | "cylinder" | "cone" | "torus" | "capsule" | "wedge" | "lathe" | "extrude"
+shape ::= "box" | "roundbox" | "sphere" | "dome" | "cylinder" | "tube" | "cone" | "pyramid" | "prism" | "torus" | "arch" | "capsule" | "wedge" | "star" | "gear" | "lathe" | "extrude"
 label ::= [^\n|]{1,32}
 num ::= "-"? [0-9]{1,3} ("." [0-9]{1,3})?
 size ::= num (" " num){0,2}
@@ -274,6 +308,11 @@ export function parseModelLine(line) {
       part.mirrorX = true;
       const at = extra.match(/@\s*(-?\d+(?:\.\d+)?)/);
       if (at && Number(at[1])) part.mirrorAt = Number(at[1]);
+    }
+    else if (/^(r|n|arc)\s*=/i.test(extra)) {
+      const [k, v] = extra.split('=').map((x) => x.trim().toLowerCase());
+      const val = Number(v);
+      if (Number.isFinite(val)) part[{ r: 'round', n: 'sides', arc: 'arc' }[k]] = val;
     }
     else if (/^points/i.test(extra)) {
       part.points = extra
@@ -315,6 +354,9 @@ export function modelToText(model) {
   const lines = [`name: ${model.name}`];
   for (const p of model.parts) {
     let line = `${p.shape} | ${p.name} | ${p.size.map(r).join(' ')} | ${p.position.map(r).join(' ')} | ${p.rotation.map(r).join(' ')} | ${p.color} | ${p.material}`;
+    if (p.round) line += ` | r=${r(p.round)}`;
+    if (p.sides) line += ` | n=${Math.round(p.sides)}`;
+    if (p.arc) line += ` | arc=${Math.round(p.arc)}`;
     if (p.mirrorX) line += p.mirrorAt ? ` | mirror@${r(p.mirrorAt)}` : ' | mirror';
     if (p.points && p.points.length) line += ' | points ' + p.points.map((pt) => pt.map(r).join(' ')).join(', ');
     lines.push(line);

@@ -1,0 +1,59 @@
+# Testet die Code-KI mit dem echten Modell (Qwen3.5-9B, auf der CPU des GitHub-Servers):
+# Schreibt sie Änderungen als SEARCH/REPLACE-Blöcke, passen sie, und wie viel schneller ist das?
+name: KI-Benchmark
+
+on:
+  push:
+    branches: [bench]
+    paths: ['bench/**', 'src/prompts.js', 'src/edits.js', 'src/project.js', '.github/workflows/benchmark.yml']
+  workflow_dispatch:
+    inputs:
+      think:
+        description: 'Nachdenk-Budget in Token (0, 250, 700)'
+        default: '0'
+      only:
+        description: 'Nur diese Aufgaben (Komma-getrennt, leer = alle)'
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Modell aus dem Cache
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: qwen35-9b-q4km-v1
+      - name: Modell laden (Qwen3.5-9B Q4_K_M, 5,7 GB)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p models
+          curl -L --fail --retry 4 --retry-delay 10 -o models/Qwen3.5-9B-Q4_K_M.gguf \
+            "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf?download=true"
+      - name: node-llama-cpp installieren
+        working-directory: bench
+        run: |
+          npm init -y >/dev/null
+          npm i --no-audit --no-fund node-llama-cpp@3.22.3
+      - name: Benchmark
+        env:
+          BENCH_THINK: ${{ github.event.inputs.think || '0' }}
+          BENCH_ONLY: ${{ github.event.inputs.only || '' }}
+          BENCH_OUT: bench-results.json
+        run: |
+          nproc; free -g
+          node bench/edit-bench.mjs models/Qwen3.5-9B-Q4_K_M.gguf
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-results
+          path: bench-results.json
