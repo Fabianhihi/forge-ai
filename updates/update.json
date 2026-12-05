@@ -1,10 +1,10 @@
 {
-  "version": "1.14.0",
+  "version": "1.15.0",
   "runtime": "electron-45.3.2+nlc-3.22.3",
-  "notes": "Neu in 1.14.0: Die KI versteht Bilder! Im 3D-Tab kannst du ein Bild hochladen, reinziehen oder mit Strg+V einfügen – die KI schaut es sich an und baut es als 3D-Modell nach. Auch im Chat kannst du Bilder anhängen (z. B. Screenshots von Fehlern). Und der Coder kann jetzt 3D-Modelle beim 3D-Designer bestellen und direkt in 3D-Spielen benutzen (three.js ist eingebaut, läuft offline). Bilder verstehen braucht das Effizient-Modell; beim ersten Bild lädt FORGE einmalig ca. 1 GB nach.",
+  "notes": "Neu in 1.15.0: Der Coder ist viel schneller und macht weniger Fehler. Bei Änderungen schreibt die KI nur noch die geänderten Stellen statt der ganzen Datei – FORGE setzt sie selbst ein (im Test 5× weniger Text, Änderungen in Sekunden statt in einer Minute). Neue Selbstprüfung mit Testlauf: Python- und JavaScript-Programme werden vor dem Start kurz unsichtbar ausgeführt (inklusive Tastendrücken bei pygame), Abstürze behebt die KI automatisch. Platzhalter wie „# Rest bleibt gleich“ werden erkannt. Neue Spiele starten mit bewährten Grundgerüsten (pygame, HTML-Canvas, three.js). Während du tippst, liest die KI den Chat schon ein – Antworten beginnen sofort. Die KI läuft möglichst ganz auf der Grafikkarte, denkt bei Änderungen kürzer nach und wird gestoppt, falls sie sich wiederholt. „Ausführen“ startet jetzt das ganze Projekt mit allen Dateien aus dem Chat. Im 3D-Designer gibt es neue Formen: abgerundete Kisten, Kuppeln, Rohre, Pyramiden, Prismen, Bögen, Sterne und Zahnräder.",
   "app": {
-    "file": "forge-app-1.14.0.json.gz",
-    "sha256": "7a16a32dd51243d84b803aa87b50f04824d70c1df7158a951f8c5e681b8ffb58",
-    "size": 941487
+    "file": "forge-app-1.15.0.json.gz",
+    "sha256": "49a4ec3630a653b4a91cd53a45072b35cd2f29cd9e5ac7d8ab9c5eaf2c8ba84d",
+    "size": 969600
   }
 }

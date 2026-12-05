@@ -1,6 +1,7 @@
 // FORGE AI – 3D-Modelle aus Teil-Listen bauen (benutzt vom 3D-Tab und von Spielen des Coders)
 // 3D-Ansicht: baut Modelle aus dem JSON der KI und exportiert sie als GLB / OBJ / STL
 import * as THREE from 'three';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 
 // Nur leuchtende Teile (Material „glow“) bekommen den Glüh-Effekt
 export const BLOOM_LAYER = 1;
@@ -75,6 +76,9 @@ export function normalizeModel(raw) {
     if (shape === 'cube') shape = 'box';
     if (shape === 'ball') shape = 'sphere';
     if (shape === 'ring') shape = 'torus';
+    if (shape === 'roundedbox' || shape === 'rounded_box') shape = 'roundbox';
+    if (shape === 'halfsphere' || shape === 'hemisphere') shape = 'dome';
+    if (shape === 'pipe') shape = 'tube';
     if (!SHAPES.includes(shape)) shape = 'box';
     const size = Array.isArray(p.size) ? p.size.map((v) => num(v, 0.1)) : [0.1, 0.1, 0.1];
     let points = Array.isArray(p.points)
@@ -97,6 +101,9 @@ export function normalizeModel(raw) {
       ...(p.mirrorX ? { mirrorX: true } : {}),
       ...(p.mirrorX && Number.isFinite(+p.mirrorAt) && +p.mirrorAt ? { mirrorAt: +p.mirrorAt } : {}),
       ...(p.fromTemplate ? { fromTemplate: String(p.fromTemplate) } : {}),
+      ...(+p.round > 0 ? { round: Math.min(+p.round, 50) } : {}),
+      ...(+p.sides >= 3 ? { sides: Math.min(Math.round(+p.sides), 64) } : {}),
+      ...(+p.arc > 0 && +p.arc < 360 ? { arc: +p.arc } : {}),
     });
   }
   if (!parts.length) throw new Error('Das Modell enthält keine Teile');
@@ -123,23 +130,121 @@ export function compactModel(model) {
 }
 
 // ---------- Geometrie ----------
+const sidesOf = (p, d) => (p.sides >= 3 ? Math.min(64, Math.round(p.sides)) : d);
+
+// Zwei Geometrien ohne Index zusammenfügen (für Kuppel + Boden)
+function mergeSimple(geos) {
+  const parts = geos.map((g) => (g.index ? g.toNonIndexed() : g));
+  const out = new THREE.BufferGeometry();
+  for (const attr of ['position', 'normal', 'uv']) {
+    const arrays = parts.map((g) => g.getAttribute(attr).array);
+    const len = arrays.reduce((n, a) => n + a.length, 0);
+    const merged = new Float32Array(len);
+    let o = 0;
+    for (const a of arrays) {
+      merged.set(a, o);
+      o += a.length;
+    }
+    out.setAttribute(attr, new THREE.BufferAttribute(merged, parts[0].getAttribute(attr).itemSize));
+  }
+  return out;
+}
+
 export function buildGeometry(p) {
   const s = p.size;
   switch (p.shape) {
     case 'box':
-      return new THREE.BoxGeometry(clampSize(s[0], 0.1), clampSize(s[1], s[0] || 0.1), clampSize(s[2], s[0] || 0.1));
-    case 'sphere':
-      return new THREE.SphereGeometry(clampSize(s[0], 0.1), 40, 24);
+    case 'roundbox': {
+      const w = clampSize(s[0], 0.1);
+      const h = clampSize(s[1], s[0] || 0.1);
+      const d = clampSize(s[2], s[0] || 0.1);
+      const minSide = Math.min(w, h, d);
+      const r = p.shape === 'roundbox' ? (p.round > 0 ? p.round : minSide * 0.18) : p.round > 0 ? p.round : 0;
+      if (r > 0) return new RoundedBoxGeometry(w, h, d, 4, Math.min(r, minSide * 0.49));
+      return new THREE.BoxGeometry(w, h, d);
+    }
+    case 'sphere': {
+      const g = new THREE.SphereGeometry(1, 40, 24);
+      // 3 Werte = Ei/Ellipsoid (Breite Höhe Tiefe), 1 Wert = Radius
+      if (s.length >= 3) g.scale(clampSize(s[0], 0.1) / 2, clampSize(s[1], 0.1) / 2, clampSize(s[2], 0.1) / 2);
+      else g.scale(clampSize(s[0], 0.1), clampSize(s[0], 0.1), clampSize(s[0], 0.1));
+      return g;
+    }
+    case 'dome': {
+      const r = clampSize(s[0], 0.1);
+      const g = new THREE.SphereGeometry(r, 40, 16, 0, Math.PI * 2, 0, Math.PI / 2);
+      // Boden schließen und Mitte des Teils in die Mitte der Höhe legen
+      const cap = new THREE.CircleGeometry(r, 40);
+      cap.rotateX(Math.PI / 2);
+      const merged = mergeSimple([g, cap]);
+      merged.translate(0, -r / 2, 0);
+      return merged;
+    }
+    case 'tube': {
+      const ro = clampSize(s[0], 0.1);
+      const h = clampSize(s[1], 0.2);
+      const wall = Math.min(p.round > 0 ? p.round : ro * 0.25, ro * 0.95);
+      const ri = ro - wall;
+      const pts = [new THREE.Vector2(ri, -h / 2), new THREE.Vector2(ro, -h / 2), new THREE.Vector2(ro, h / 2), new THREE.Vector2(ri, h / 2), new THREE.Vector2(ri, -h / 2)];
+      return new THREE.LatheGeometry(pts, sidesOf(p, 40));
+    }
+    case 'pyramid': {
+      const w = clampSize(s[0], 0.2);
+      const g = new THREE.ConeGeometry(w / Math.SQRT2, clampSize(s[1], 0.2), 4);
+      g.rotateY(Math.PI / 4);
+      return g;
+    }
+    case 'prism':
+      return new THREE.CylinderGeometry(clampSize(s[0], 0.1), clampSize(s[0], 0.1), clampSize(s[1], 0.2), Math.max(3, sidesOf(p, 6)));
+    case 'arch':
+      return new THREE.TorusGeometry(clampSize(s[0], 0.2), clampSize(s[1], 0.05), 18, 48, ((p.arc > 0 ? p.arc : 180) * Math.PI) / 180);
+    case 'star':
+    case 'gear': {
+      const R = clampSize(s[0], 0.1);
+      const depth = clampSize(s[1] != null ? s[1] : s[0] * 0.2, 0.02);
+      const shape = new THREE.Shape();
+      if (p.shape === 'star') {
+        const n = Math.max(3, sidesOf(p, 5));
+        for (let i = 0; i < n * 2; i++) {
+          const a = (i / (n * 2)) * Math.PI * 2 + Math.PI / 2;
+          const rr = i % 2 ? R * 0.45 : R;
+          if (i === 0) shape.moveTo(Math.cos(a) * rr, Math.sin(a) * rr);
+          else shape.lineTo(Math.cos(a) * rr, Math.sin(a) * rr);
+        }
+      } else {
+        const n = Math.max(4, sidesOf(p, 12));
+        const ri = R * 0.8;
+        for (let i = 0; i < n; i++) {
+          const a0 = (i / n) * Math.PI * 2;
+          const st = (Math.PI * 2) / n;
+          const pts = [
+            [ri, a0],
+            [R, a0 + st * 0.15],
+            [R, a0 + st * 0.45],
+            [ri, a0 + st * 0.6],
+          ];
+          pts.forEach(([rr, a], k) => (i === 0 && k === 0 ? shape.moveTo(Math.cos(a) * rr, Math.sin(a) * rr) : shape.lineTo(Math.cos(a) * rr, Math.sin(a) * rr)));
+        }
+        const hole = new THREE.Path();
+        hole.absarc(0, 0, R * 0.22, 0, Math.PI * 2, true);
+        shape.holes.push(hole);
+      }
+      shape.closePath();
+      const bev = Math.min(depth * 0.12, 0.02);
+      const g = new THREE.ExtrudeGeometry(shape, { depth: Math.max(depth - bev * 2, 0.001), bevelEnabled: true, bevelThickness: bev, bevelSize: bev, bevelSegments: 2, curveSegments: 6 });
+      g.translate(0, 0, -depth / 2 + bev);
+      return g;
+    }
     case 'cylinder': {
       const rt = Math.abs(num(s[0], 0.1));
       const h = clampSize(s[1], 0.2);
       const rb = s.length > 2 ? Math.abs(num(s[2], rt)) : rt;
-      return new THREE.CylinderGeometry(Math.min(rt, 200), Math.min(rb, 200), h, 40);
+      return new THREE.CylinderGeometry(Math.min(rt, 200), Math.min(rb, 200), h, sidesOf(p, 40));
     }
     case 'cone':
-      return new THREE.ConeGeometry(clampSize(s[0], 0.1), clampSize(s[1], 0.2), 40);
+      return new THREE.ConeGeometry(clampSize(s[0], 0.1), clampSize(s[1], 0.2), sidesOf(p, 40));
     case 'torus':
-      return new THREE.TorusGeometry(clampSize(s[0], 0.2), clampSize(s[1], 0.05), 18, 56);
+      return new THREE.TorusGeometry(clampSize(s[0], 0.2), clampSize(s[1], 0.05), 18, 56, ((p.arc > 0 && p.arc < 360 ? p.arc : 360) * Math.PI) / 180);
     case 'capsule':
       return new THREE.CapsuleGeometry(clampSize(s[0], 0.1), clampSize(s[1], 0.2), 8, 20);
     case 'wedge': {

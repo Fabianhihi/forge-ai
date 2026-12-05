@@ -1,0 +1,15 @@
+{
+  "name": "forge-ai",
+  "productName": "FORGE AI",
+  "version": "1.15.0",
+  "description": "Deine eigene lokale KI für Code und 3D-Modelle – eingebauter KI-Motor, ohne Cloud, ohne API-Key.",
+  "main": "boot.js",
+  "license": "MIT",
+  "dependencies": {
+    "node-llama-cpp": "3.22.3"
+  },
+  "forge": {
+    "runtime": "electron-45.3.2+nlc-3.22.3",
+    "updateRepo": "Fabianhihi/forge-ai"
+  }
+}

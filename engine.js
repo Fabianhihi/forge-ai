@@ -766,6 +766,9 @@ class Engine extends EventEmitter {
     // statt mit „zu wenig Speicher“ abzubrechen.
     const steps = [];
     if (this.llama.gpu) {
+      // Am schnellsten: das ganze Modell auf der Grafikkarte. Lieber etwas weniger Gedächtnis (mind. 8K)
+      // als Teile in den langsamen Arbeitsspeicher auszulagern (das halbiert die Geschwindigkeit).
+      if (!(loadEntry && loadEntry.size > 12e9)) steps.push({ label: 'gpu-voll', gpuLayers: 'max', ctxMin: Math.min(want, 8192) });
       steps.push({ label: 'auto', gpuLayers: { fitContext: { contextSize: want } } });
       if (totalLayers) for (const f of [0.85, 0.7, 0.55, 0.4, 0.25, 0.1]) steps.push({ label: Math.round(f * 100) + '%', gpuLayers: Math.max(1, Math.floor(totalLayers * f)) });
     }
@@ -784,7 +787,7 @@ class Engine extends EventEmitter {
             return;
           }
           const context = await model.createContext({
-            contextSize: { min: 2048, max: want },
+            contextSize: { min: step.ctxMin || 2048, max: want },
             failedCreationRemedy: { retries: 6, autoContextSizeShrink: 0.2 },
           });
           this.model = model;
@@ -806,7 +809,7 @@ class Engine extends EventEmitter {
     const onGpu = this.model.gpuLayers;
     const share = totalLayers ? Math.min(100, Math.round((onGpu / totalLayers) * 100)) : onGpu > 0 ? 100 : 0;
     let memNote = null;
-    const bigModel = loadEntry && loadEntry.upgrade; // läuft absichtlich teils im RAM
+    const bigModel = loadEntry && loadEntry.size > 12e9; // Profi-Modell läuft absichtlich teils im RAM
     if (this.llama.gpu && share < 100 && !bigModel) {
       memNote =
         share === 0
@@ -841,14 +844,18 @@ class Engine extends EventEmitter {
   }
 
   // ---------- Vorladen: Systemprompt schon mal verarbeiten, damit die erste Antwort sofort startet ----------
-  preload(messages) {
+  // Auch für ganze Chats: Während du tippst, liest die KI den bisherigen Verlauf schon ein –
+  // nach dem Senden fängt sie dann sofort an zu schreiben.
+  preload(messages, bot) {
     const job = this.queue.then(async () => {
-      if (this.state.status !== 'ready' || !this.session) return false;
+      if (this.state.status !== 'ready' || !this.session || this.suspended) return false;
+      if (bot && BOTS.includes(bot) && !this.isReadyFor(bot)) return false;
       const t0 = Date.now();
-      const toItem = (m) => (m.role === 'system' ? { type: 'system', text: m.content } : { type: 'user', text: m.content });
+      const toItem = (m) =>
+        m.role === 'system' ? { type: 'system', text: m.content } : m.role === 'assistant' ? { type: 'model', response: [m.content || ''] } : { type: 'user', text: m.content };
       this.session.setChatHistory(messages.map(toItem));
       await this.session.preloadPrompt('');
-      this.log('info', `Systemprompt vorgeladen (${Date.now() - t0} ms)`);
+      this.log('info', `${messages.length > 1 ? `Chat (${messages.length - 1} Nachrichten)` : 'Systemprompt'} vorgeladen (${Date.now() - t0} ms)`);
       return true;
     });
     this.queue = job.catch(() => {});
@@ -912,7 +919,7 @@ Nicht suchen bei: normalem Programmieren, Erklären von Grundlagen, Plaudern, Re
     return null;
   }
 
-  async _webContext(messages, onText, signal) {
+  async _webContext(messages, onText, signal, bot) {
     const last = messages[messages.length - 1];
     const ctx = (this.context && this.context.contextSize) || 4096;
     const budget = Math.max(1200, Math.min(9000, (ctx - 2500) * 2)); // Zeichen für Internet-Text
@@ -938,7 +945,11 @@ Nicht suchen bei: normalem Programmieren, Erklären von Grundlagen, Plaudern, Re
       let query = null;
       const forced = /\b(such|google|recherchier|im internet|im netz|online nach|web ?such|nachschauen|schau nach)/i.test(last.content);
       const codeHeavy = /```/.test(last.content) || last.content.length > 2500;
-      if (!urls.length && (forced || !codeHeavy)) {
+      // Beim Programmieren fast nie nötig – und die Vorab-Frage würde den Zwischenspeicher der KI leeren
+      // (dann müsste sie den ganzen Chat neu lesen). Nur bei Hinweisen auf aktuelle Infos fragen.
+      const codeBot = bot === 'code';
+      const maybeFresh = /\b(neueste|neuesten|aktuell|version|update|release|doku|dokumentation|documentation|api\b|bibliothek|library|framework|npm|pip|20\d\d|news|preis|was ist|wer ist|gibt es)/i.test(last.content);
+      if (!urls.length && (forced || (!codeHeavy && (!codeBot || maybeFresh)))) {
         query = await this._decideSearch(messages, signal);
         if (signal.aborted) return null;
       }
@@ -1048,6 +1059,7 @@ Nicht suchen bei: normalem Programmieren, Erklären von Grundlagen, Plaudern, Re
       if (process.env.FORGE_TEST_REPLY_FILE && /^[🔧🔁🔍]/u.test(q)) return fs.readFileSync(process.env.FORGE_TEST_REPLY_FILE, 'utf8');
       return null;
     })();
+    if (process.env.FORGE_TEST_LOG_REQ) fs.appendFileSync(process.env.FORGE_TEST_LOG_REQ, JSON.stringify({ bot, think, messages }) + '\n');
     if (testReply != null) {
       let reply = testReply;
       const th = /^<think>([\s\S]*?)<\/think>\s*/.exec(reply);
@@ -1058,8 +1070,11 @@ Nicht suchen bei: normalem Programmieren, Erklären von Grundlagen, Plaudern, Re
           await new Promise((r) => setTimeout(r, 8));
         }
       }
+      let tt = '';
       for (let i = 0; i < reply.length; i += 12) {
         onText(reply.slice(i, i + 12));
+        tt += reply.slice(i, i + 12);
+        if (isLooping(tt)) return { aborted: false, loop: true, tps: 0, tokens: 0 };
         await new Promise((r) => setTimeout(r, 5));
       }
       return { aborted: false, tps: 0, tokens: 0 };
@@ -1069,7 +1084,7 @@ Nicht suchen bei: normalem Programmieren, Erklären von Grundlagen, Plaudern, Re
     let last = messages[messages.length - 1];
     // Internet: erst entscheiden, ob gesucht werden muss, dann Ergebnisse an die Frage hängen
     if (useWeb && !schema && !gbnf && last && last.role === 'user') {
-      const extra = await this._webContext(messages, onText, signal);
+      const extra = await this._webContext(messages, onText, signal, bot);
       if (signal.aborted) return { aborted: true };
       if (extra) last = { ...last, content: last.content + extra };
     }
@@ -1085,21 +1100,44 @@ Nicht suchen bei: normalem Programmieren, Erklären von Grundlagen, Plaudern, Re
     }
     let tokens = 0;
     let tFirst = 0;
+    // Eigener Abbruch-Schalter: bei Schleifen stoppen wir selbst
+    const ctl = new AbortController();
+    if (signal.aborted) ctl.abort();
+    else signal.addEventListener('abort', () => ctl.abort(), { once: true });
+    let tail = '';
+    let sinceCheck = 0;
+    let looped = false;
+    const watch = (t) => {
+      tail = (tail + t).slice(-4000);
+      sinceCheck += t.length;
+      if (sinceCheck > 150) {
+        sinceCheck = 0;
+        if (!looped && isLooping(tail)) {
+          looped = true;
+          this.log('warn', 'Die KI hat sich wiederholt – Antwort abgebrochen');
+          ctl.abort();
+        }
+      }
+    };
     // Denkende Modelle (Qwen3.6): erst nachdenken, dann antworten – Gedanken werden live angezeigt.
     // Bei festen Formaten (3D, JSON) wird nicht nachgedacht.
     const entry = this.loadedEntry();
     const thinks = !!(entry && entry.thinks);
     // Allrounder: nur bei „Gründlich“ kurz nachdenken, sonst sofort antworten
     const level = bot === 'chat' ? (think === 'deep' ? 'short' : 'off') : think;
-    const thoughtBudget = !thinks || grammar ? 0 : { off: 0, short: 700, deep: 2500 }[level] ?? 700;
+    // „mini“: automatische Reparaturen – der Fehler steht schon da, kurzes Nachdenken reicht
+    const thoughtBudget = !thinks || grammar ? 0 : { off: 0, mini: 250, short: 700, deep: 2500 }[level] ?? 700;
     const opts = {
       temperature,
       maxTokens: maxTokens || undefined,
       grammar,
-      signal,
+      signal: ctl.signal,
       stopOnAbortSignal: true,
       budgets: { thoughtTokens: thoughtBudget },
-      onTextChunk: (t) => onText(t),
+      onTextChunk: (t) => {
+        watch(t);
+        onText(t);
+      },
       onToken: (toks) => {
         if (!tFirst) tFirst = Date.now();
         tokens += toks.length;
@@ -1117,8 +1155,27 @@ Nicht suchen bei: normalem Programmieren, Erklären von Grundlagen, Plaudern, Re
     }
     await this.session.prompt(last.content, opts);
     const secs = tFirst ? (Date.now() - tFirst) / 1000 : 0;
-    return { aborted: signal.aborted, tps: secs > 0.2 ? tokens / secs : 0, tokens };
+    return { aborted: signal.aborted, loop: looped, tps: secs > 0.2 ? tokens / secs : 0, tokens };
   }
+}
+
+// Hängt die KI in einer Schleife fest? (dieselbe Zeile immer wieder – passiert kleinen Modellen manchmal)
+function isLooping(t) {
+  const lines = t.split('\n').slice(0, -1).slice(-30);
+  if (lines.length >= 30) {
+    const uniq = new Set(lines.map((l) => l.trim()));
+    if (uniq.size <= 2 && [...uniq].some((l) => l.length >= 8 && /[a-zäöüß]{3}/i.test(l))) return true;
+  }
+  const s = t.slice(-2000);
+  for (const n of [50, 80, 120]) {
+    if (s.length < n * 15) continue;
+    const chunk = s.slice(-n);
+    if (!/[a-zäöüß]{3}/i.test(chunk)) continue;
+    let count = 0;
+    for (let i = s.length - n; i >= 0 && s.slice(i, i + n) === chunk; i -= n) count++;
+    if (count >= 15) return true;
+  }
+  return false;
 }
 
 function friendly(err) {

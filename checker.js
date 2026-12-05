@@ -123,6 +123,168 @@ async function checkPython(dir, pyFiles) {
   return { problems: list };
 }
 
+// ---------- Testlauf: das Programm kurz unsichtbar starten und Laufzeitfehler finden ----------
+// Nur, wenn der Code nichts Gefährliches tut (keine anderen Programme, kein Internet, keine Dateien
+// außerhalb des Testordners). Fenster-Programme (tkinter …) werden nicht gestartet, pygame läuft unsichtbar.
+const RISKY_PY = /\b(subprocess|os\.(system|popen|remove|unlink|rmdir|removedirs|rename|replace|kill|chdir|startfile|exec\w*|spawn\w*|walk|listdir|scandir)|shutil|socket|requests|urllib|http\.client|webbrowser|ctypes|winreg|winsound|smtplib|ftplib|telnetlib|paramiko|pyautogui|pynput|keyboard|mouse|win32\w*|multiprocessing|signal|getpass|expanduser|home\(\)|getenv|environ|__import__|importlib|glob)\b|\b(eval|exec)\s*\(|['"][A-Za-z]:[\\/]|['"]\/(home|Users|etc|usr|var|tmp|root|mnt)\b/;
+const GUI_PY = /^\s*(import|from)\s+(tkinter|turtle|PyQt\d?|PySide\d?|wx|kivy|pyglet|arcade|ursina|panda3d|customtkinter)\b/m;
+const RISKY_JS = /\b(child_process|cluster|worker_threads|dgram|net|tls|https?|http2|dns|os|vm|inspector|readline\/promises)\b['"]|\.(rmSync|rm|unlink|unlinkSync|rmdir|rmdirSync|rename|renameSync|chmod|chmodSync|chown|symlink|symlinkSync)\s*\(|\bhomedir\b|process\.(env|kill|chdir|exit\s*\(\s*\)\s*;?\s*\/\/)|\beval\s*\(|new Function\s*\(|['"][A-Za-z]:[\\/]|['"]\/(home|Users|etc|usr|var|tmp|root|mnt)\b|\bfetch\s*\(|require\s*\(\s*[^'"\s]/;
+
+const PY_RUN = String.raw`
+import sys, os, runpy
+entry = sys.argv[1]
+sys.argv = [entry]
+sys.path.insert(0, os.getcwd())
+if os.environ.get("FORGE_TEST_PYGAME") == "1":
+    try:
+        import pygame
+        _get = pygame.event.get
+        _n = [0]
+        _keys = [pygame.K_SPACE, pygame.K_RETURN, pygame.K_RIGHT, pygame.K_UP, pygame.K_LEFT, pygame.K_DOWN, pygame.K_w, pygame.K_a, pygame.K_s, pygame.K_d, pygame.K_r, pygame.K_1]
+        def _fake(*a, **k):
+            ev = list(_get(*a, **k))
+            _n[0] += 1
+            i = _n[0]
+            try:
+                if i == 6:
+                    ev += [pygame.event.Event(pygame.MOUSEMOTION, pos=(320, 240), rel=(4, 2), buttons=(0, 0, 0)),
+                           pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(320, 240)),
+                           pygame.event.Event(pygame.MOUSEBUTTONUP, button=1, pos=(320, 240))]
+                j = i - 10
+                if j >= 0 and j % 3 == 0 and j // 3 < len(_keys):
+                    key = _keys[j // 3]
+                    nm = pygame.key.name(key)
+                    ev.append(pygame.event.Event(pygame.KEYDOWN, key=key, mod=0, unicode=nm if len(nm) == 1 else ("\r" if key == pygame.K_RETURN else (" " if key == pygame.K_SPACE else "")), scancode=0))
+                elif j >= 1 and j % 3 == 1 and (j - 1) // 3 < len(_keys):
+                    ev.append(pygame.event.Event(pygame.KEYUP, key=_keys[(j - 1) // 3], mod=0, unicode="", scancode=0))
+            except Exception:
+                pass
+            return ev
+        pygame.event.get = _fake
+    except Exception:
+        pass
+runpy.run_path(entry, run_name="__main__")
+`;
+
+function killTree(cp) {
+  if (!cp || cp.exitCode !== null) return;
+  try {
+    if (process.platform === 'win32') spawn('taskkill', ['/PID', String(cp.pid), '/T', '/F'], { windowsHide: true });
+    else process.kill(-cp.pid, 'SIGKILL');
+  } catch {
+    try {
+      cp.kill('SIGKILL');
+    } catch {}
+  }
+}
+
+// Programm starten, ein paar Eingaben schicken, nach ms Millisekunden beenden
+function trialRun(bin, args, { cwd, env, ms = 3500, stdin = '' }) {
+  return new Promise((resolve) => {
+    let out = '';
+    let err = '';
+    let done = false;
+    let timedOut = false;
+    const cp = spawn(bin, args, { cwd, env, windowsHide: true, detached: process.platform !== 'win32' });
+    const cap = (s, d) => (s.length > 200000 ? s : s + d);
+    cp.stdout.on('data', (d) => (out = cap(out, String(d))));
+    cp.stderr.on('data', (d) => (err = cap(err, String(d))));
+    cp.stdin.on('error', () => {});
+    try {
+      cp.stdin.end(stdin);
+    } catch {}
+    const t = setTimeout(() => {
+      timedOut = true;
+      killTree(cp);
+    }, ms);
+    const fin = (code, e) => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      resolve({ code, out, err: e ? e.message : err, timedOut });
+    };
+    cp.on('error', (e) => fin(-1, e));
+    cp.on('close', (code) => fin(code));
+  });
+}
+
+// Letzten Python-Fehler aus einem Traceback holen (Datei + Zeile im Code der KI)
+function pyTraceback(text, names) {
+  const lines = String(text).split(/\r?\n/);
+  const start = lines.map((l, i) => (/^Traceback \(most recent call last\)/.test(l) ? i : -1)).filter((i) => i >= 0).pop();
+  if (start == null) return null;
+  let file = '';
+  let line = 0;
+  for (const l of lines.slice(start)) {
+    const m = /^\s*File "(.+?)", line (\d+)/.exec(l);
+    if (m && names.has(path.basename(m[1]))) {
+      file = path.basename(m[1]);
+      line = +m[2];
+    }
+  }
+  const msg = lines
+    .slice(start)
+    .filter((l) => l.trim() && !/^\s/.test(l) && !/^Traceback/.test(l))
+    .pop();
+  return msg ? { file, line, msg: msg.trim() } : null;
+}
+
+async function trialPython(dir, entry, files) {
+  const rt = runner.detectRuntimes().python;
+  const c = rt && rt._cmd;
+  if (!c) return { skipped: 'Testlauf: Python fehlt' };
+  const code = Object.entries(files)
+    .filter(([n]) => /\.py$/i.test(n))
+    .map(([, v]) => String(v))
+    .join('\n');
+  if (GUI_PY.test(code)) return { skipped: 'Testlauf übersprungen (Fenster-Programm)' };
+  if (RISKY_PY.test(code)) return { skipped: 'Testlauf übersprungen (greift auf System, Dateien oder Internet zu)' };
+  fs.writeFileSync(path.join(dir, '_forge_run.py'), PY_RUN);
+  const env = {
+    ...process.env,
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONUTF8: '1',
+    PYTHONDONTWRITEBYTECODE: '1',
+    SDL_VIDEODRIVER: 'dummy',
+    SDL_AUDIODRIVER: 'dummy',
+    PYGAME_HIDE_SUPPORT_PROMPT: '1',
+    MPLBACKEND: 'Agg',
+    FORGE_TEST_PYGAME: /^\s*(import|from)\s+pygame\b/m.test(code) ? '1' : '0',
+    ...(c.forge ? { PYTHONNOUSERSITE: '1' } : {}),
+  };
+  const r = await trialRun(c.bin, [...c.pre, '-u', '_forge_run.py', path.basename(entry)], { cwd: dir, env, ms: 4000, stdin: '1\n2\n3\n4\n5\n' });
+  if (r.timedOut || r.code === 0) return { problems: [] };
+  const names = new Set(Object.keys(files).map((n) => path.basename(n)));
+  const tb = pyTraceback(r.err, names);
+  // Eingabe zu Ende (wir schicken nur ein paar Testeingaben) oder Abbruch ist kein Fehler des Programms
+  if (!tb || /^(EOFError|KeyboardInterrupt|SystemExit)\b/.test(tb.msg)) return { problems: [] };
+  if (!tb.file) return { problems: [] }; // Fehler nur in Bibliotheken ohne eigene Zeile → nicht sicher genug
+  return { problems: [{ file: tb.file, line: tb.line, msg: 'Beim Testlauf: ' + tb.msg, kind: 'error', type: 'Runtime' }] };
+}
+
+async function trialNode(dir, entry, files) {
+  const code = Object.entries(files)
+    .filter(([n]) => /\.(m?js|cjs)$/i.test(n))
+    .map(([, v]) => String(v))
+    .join('\n');
+  if (RISKY_JS.test(code)) return { skipped: 'Testlauf übersprungen (greift auf System, Dateien oder Internet zu)' };
+  const r = await trialRun(NODE, ['--no-warnings', path.basename(entry)], { cwd: dir, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, ms: 3000, stdin: '1\n2\n3\n4\n5\n' });
+  if (r.timedOut || r.code === 0) return { problems: [] };
+  const names = new Set(Object.keys(files).map((n) => path.basename(n)));
+  const err = String(r.err);
+  const msgLine = err.split(/\r?\n/).find((l) => /^\w*(Error|Exception)\b.*:|^Uncaught /.test(l.trim()));
+  if (!msgLine || /ERR_USE_AFTER_CLOSE|readline was closed/i.test(err)) return { problems: [] };
+  let file = '';
+  let line = 0;
+  const fm = [...err.matchAll(/([^\s(]+\.(?:m?js|cjs)):(\d+)(?::\d+)?/g)].find((m) => names.has(path.basename(m[1].replace(/^file:\/\//, ''))));
+  if (fm) {
+    file = path.basename(fm[1].replace(/^file:\/\//, ''));
+    line = +fm[2];
+  }
+  if (!file) return { problems: [] };
+  return { problems: [{ file, line, msg: 'Beim Testlauf: ' + msgLine.trim(), kind: 'error', type: 'Runtime' }] };
+}
+
 // ---------- JavaScript / TypeScript (nur Syntax, nichts wird ausgeführt) ----------
 const JS_CHECK = String.raw`
 const vm = require('vm');
@@ -275,16 +437,27 @@ async function check(spec) {
       const safe = path.basename(name).replace(/[^\w.\- ]+/g, '_');
       if (safe && !safe.startsWith('_forge_')) fs.writeFileSync(path.join(dir, safe), content);
     }
-    const names = Object.keys(files).map((n) => path.basename(n));
+    // Nur die Dateien prüfen, die die KI gerade geschrieben hat (die anderen liegen nur zum Importieren dabei)
+    const focus = Array.isArray(spec.focus) && spec.focus.length ? new Set(spec.focus.map((f) => path.basename(f))) : null;
+    const names = Object.keys(files)
+      .map((n) => path.basename(n))
+      .filter((n) => !focus || focus.has(n));
+    const entry = path.basename(spec.entry || '');
     if (spec.kind === 'python') {
-      merge(await checkPython(dir, names.filter((n) => /\.py$/i.test(n))), 'Syntax & Namen');
+      const st = await checkPython(dir, names.filter((n) => /\.py$/i.test(n)));
+      merge(st, 'Syntax & Namen');
+      // Testlauf nur, wenn die Prüfung oben sauber war und keine Module fehlen
+      if (spec.runTest !== false && !st.skipped && !(st.problems || []).length && /\.py$/i.test(entry)) merge(await trialPython(dir, entry, files), 'Testlauf');
     } else if (spec.kind === 'javascript' || spec.kind === 'typescript') {
       const src = names.filter((n) => /\.(m?js|cjs|ts|mts)$/i.test(n)).map((n) => ({ file: n, code: files[n] || files[Object.keys(files).find((k) => path.basename(k) === n)], ts: /\.m?ts$/i.test(n), module: /\.m(js|ts)$/i.test(n) }));
-      merge(await checkJs(dir, src), 'Syntax');
+      const st = await checkJs(dir, src);
+      merge(st, 'Syntax');
+      if (spec.runTest !== false && spec.kind === 'javascript' && !st.skipped && !(st.problems || []).length && /\.(m?js|cjs)$/i.test(entry)) merge(await trialNode(dir, entry, files), 'Testlauf');
     } else if (spec.kind === 'web') {
       const src = [];
       for (const [n, c] of Object.entries(files)) {
         const b = path.basename(n);
+        if (focus && !focus.has(b) && b !== path.basename(spec.entry || '')) continue;
         if (/\.html?$/i.test(b)) src.push(...htmlScripts(b, String(c)));
         else if (/\.m?js$/i.test(b)) src.push({ file: b, code: String(c), module: /\.mjs$/i.test(b) });
       }
@@ -301,4 +474,4 @@ async function check(spec) {
   return result;
 }
 
-module.exports = { check, htmlScripts };
+module.exports = { check, htmlScripts, pyTraceback };

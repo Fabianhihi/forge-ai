@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Ausweichen</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; overflow: hidden; font-family: system-ui, sans-serif; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+function resize() { cv.width = innerWidth; cv.height = innerHeight; }
+addEventListener('resize', resize); resize();
+
+const keys = {};
+addEventListener('keydown', (e) => { keys[e.code] = true; onPress(e.code); });
+addEventListener('keyup', (e) => { keys[e.code] = false; });
+
+let state = 'start';
+let player, enemies, score, spawnTimer;
+
+function reset() {
+  player = { x: cv.width / 2, y: cv.height - 60, r: 18, speed: 380, color: '#4fc3ff' };
+  enemies = [];
+  score = 0;
+  spawnTimer = 0;
+}
+
+function onPress(code) {
+  if (state === 'start' && code === 'Space') state = 'play';
+  else if (state === 'over' && code === 'KeyR') { reset(); state = 'play'; }
+}
+
+function spawnEnemy() {
+  const r = 12 + Math.random() * 18;
+  enemies.push({ x: r + Math.random() * (cv.width - 2 * r), y: -r, r, vy: 160 + Math.random() * 120 });
+}
+
+function update(dt) {
+  if (state !== 'play') return;
+  if (keys.ArrowLeft || keys.KeyA) player.x -= player.speed * dt;
+  if (keys.ArrowRight || keys.KeyD) player.x += player.speed * dt;
+  player.x = Math.max(player.r, Math.min(cv.width - player.r, player.x));
+
+  spawnTimer -= dt;
+  if (spawnTimer <= 0) {
+    spawnEnemy();
+    spawnTimer = 0.6;
+  }
+  for (const e of enemies) e.y += e.vy * dt;
+  enemies = enemies.filter((e) => e.y - e.r < cv.height);
+
+  for (const e of enemies) {
+    const dx = e.x - player.x;
+    const dy = e.y - player.y;
+    if (dx * dx + dy * dy < (e.r + player.r) ** 2) state = 'over';
+  }
+  score += dt * 10;
+}
+
+function circle(x, y, r, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function draw() {
+  ctx.fillStyle = '#12141c';
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  circle(player.x, player.y, player.r, player.color);
+  for (const e of enemies) circle(e.x, e.y, e.r, '#ff5a5a');
+  ctx.fillStyle = '#fff';
+  ctx.font = '22px system-ui';
+  ctx.textAlign = 'left';
+  ctx.fillText('Punkte: ' + Math.floor(score), 16, 32);
+  ctx.textAlign = 'center';
+  if (state === 'start') {
+    ctx.font = 'bold 54px system-ui';
+    ctx.fillText('AUSWEICHEN', cv.width / 2, cv.height / 2 - 30);
+    ctx.font = '22px system-ui';
+    ctx.fillText('Pfeiltasten/A-D bewegen · Leertaste starten', cv.width / 2, cv.height / 2 + 20);
+  } else if (state === 'over') {
+    ctx.font = 'bold 54px system-ui';
+    ctx.fillText('GAME OVER', cv.width / 2, cv.height / 2 - 30);
+    ctx.font = '22px system-ui';
+    ctx.fillText('Punkte: ' + Math.floor(score) + ' · R für Neustart', cv.width / 2, cv.height / 2 + 20);
+  }
+}
+
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+reset();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
