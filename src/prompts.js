@@ -64,11 +64,13 @@ const EDIT_RULES = `
     jump = 14
 >>>>>>> REPLACE
 \`\`\`
-- SEARCH: 2–10 Zeilen, Zeichen für Zeichen (mit Einrückung) aus der AKTUELLEN Version der Datei kopiert, und sie dürfen nur einmal in der Datei vorkommen. REPLACE: dieselben Zeilen mit deiner Änderung.
+- SEARCH: 2–10 zusammenhängende Zeilen, Zeichen für Zeichen (mit Einrückung) aus der AKTUELLEN Version der Datei kopiert. Lass keine Zeile dazwischen aus – auch keine, in der nur } steht. Die Zeilen dürfen nur einmal in der Datei vorkommen. REPLACE: dieselben Zeilen mit deiner Änderung.
+- Jeder Codeblock endet mit \`\`\`.
 - Mehrere Stellen = mehrere SEARCH/REPLACE-Paare nacheinander im selben Codeblock, von oben nach unten in der Datei.
 - Neuen Code einfügen (z. B. eine neue Funktion): eine vorhandene Zeile als SEARCH nehmen und in REPLACE diese Zeile plus den neuen Code schreiben.
 - Ganze Datei nur bei neuen Dateien, neuen Programmen oder wenn sich mehr als etwa die Hälfte ändert.
 - FORGE setzt die Änderungen selbst ein – „Ausführen“ startet danach die ganze geänderte Datei. Sag kurz, was du geändert hast.
+- Steht in einer früheren Antwort „[FORGE: … ausgeblendet …]“, hat FORGE dort alten Code weggelassen. Schreib so etwas nie selbst – immer echten Code oder Änderungsblöcke.
 `;
 
 import { expandTemplate, TEMPLATE_NAMES } from './templates.js';

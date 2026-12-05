@@ -287,6 +287,8 @@ export function lazyPlaceholders(code) {
     .split('\n')
     .forEach((l, i) => {
       const t = l.trim();
+      // Die KI hat FORGEs Hinweis „Code ausgeblendet“ abgeschrieben statt Code zu schreiben
+      if (/^\[?FORGE:.*ausgeblendet|ältere(n)? Version.*(ausgeblendet|ausgelassen)/i.test(t)) return out.push({ line: i + 1, text: t });
       if (t.length > 110) return;
       if (!LAZY_RE.test(l)) return;
       // nur echte Auslassungen: „...“ oder typische Wörter wie „bleibt gleich“

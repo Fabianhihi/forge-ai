@@ -71,7 +71,8 @@ export function analyze(messages, upto = messages.length) {
       const res = [];
       blocks.forEach((b, bi) => {
         if (b.edit) {
-          if (!b.closed) return;
+          // Vergessenes ``` am Ende ist egal, wenn die Änderung selbst vollständig ist
+          if (!b.closed && (b.openEdit || !(b.edits || []).length)) return;
           const r = resolveEdit(b, cur);
           res[bi] = r;
           if (r.file && r.applied) add({ i, file: r.file, code: r.code, src: 'edit', block: bi, lang: r.lang });
@@ -120,14 +121,12 @@ const approxTokens = (s) => Math.ceil(String(s || '').length / 3.3);
 // render(m, i, plan) baut den Text einer Nachricht (Anhänge, Bilder …) – siehe app.js
 export function buildHistory(messages, { maxTokens = 12000, keepLast = 4 } = {}) {
   const an = analyze(messages);
-  const fullSrc = new Set(['user', 'snapshot', 'full']);
   // Eine neuere Version mit Platzhaltern („# Rest bleibt gleich“) ersetzt die alte NICHT – sonst fehlt der KI der Rest
   const lazy = new Map();
   const isLazy = (w) => {
     if (!lazy.has(w.n)) lazy.set(w.n, w.src !== 'user' && lazyPlaceholders(w.code).length > 0);
     return lazy.get(w.n);
   };
-  const laterFull = (v) => an.versions.some((w) => w.n > v.n && w.file === v.file && fullSrc.has(w.src) && !isLazy(w));
   const superseded = (v) => an.versions.some((w) => w.n > v.n && w.file === v.file && !isLazy(w));
   const isLatest = (v) => an.latest[v.file] === v || !superseded(v);
   const drop = new Map(); // i -> { blocks: Map(bi -> note), files: Set(fi), snap: Set(file), keep: Set(bi) }
@@ -140,13 +139,11 @@ export function buildHistory(messages, { maxTokens = 12000, keepLast = 4 } = {})
       if (v.block != null) plan(v.i).keep.add(v.block);
       continue;
     }
-    if (v.src === 'full') plan(v.i).blocks.set(v.block, `(ältere Version von **${v.file}** – ausgelassen, die aktuelle Version steht weiter unten)`);
+    // Alte ganze Dateien werden ausgeblendet (sie sind groß). Änderungsblöcke bleiben stehen: Sie sind klein,
+    // und die KI braucht in ihren eigenen alten Antworten echte Beispiele – sonst kommt sie aus dem Tritt.
+    if (v.src === 'full') plan(v.i).blocks.set(v.block, `[FORGE: Den Code dieser älteren Version von ${v.file} hat FORGE hier ausgeblendet, um Platz zu sparen. Die aktuelle Version steht weiter unten.]`);
     else if (v.src === 'user') plan(v.i).files.add(v.fi);
     else if (v.src === 'snapshot') plan(v.i).snap.add(v.file);
-    else if (v.src === 'edit' && laterFull(v)) {
-      const r = an.results.get(v.i).res[v.block];
-      plan(v.i).blocks.set(v.block, `(Änderung an **${v.file}**: ${r.applied} ${r.applied === 1 ? 'Stelle' : 'Stellen'} geändert – schon in der aktuellen Version weiter unten enthalten)`);
-    }
   }
   const textOf = (m, i, compact) => {
     const p = drop.get(i);

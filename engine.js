@@ -844,14 +844,18 @@ class Engine extends EventEmitter {
   }
 
   // ---------- Vorladen: Systemprompt schon mal verarbeiten, damit die erste Antwort sofort startet ----------
-  preload(messages) {
+  // Auch für ganze Chats: Während du tippst, liest die KI den bisherigen Verlauf schon ein –
+  // nach dem Senden fängt sie dann sofort an zu schreiben.
+  preload(messages, bot) {
     const job = this.queue.then(async () => {
-      if (this.state.status !== 'ready' || !this.session) return false;
+      if (this.state.status !== 'ready' || !this.session || this.suspended) return false;
+      if (bot && BOTS.includes(bot) && !this.isReadyFor(bot)) return false;
       const t0 = Date.now();
-      const toItem = (m) => (m.role === 'system' ? { type: 'system', text: m.content } : { type: 'user', text: m.content });
+      const toItem = (m) =>
+        m.role === 'system' ? { type: 'system', text: m.content } : m.role === 'assistant' ? { type: 'model', response: [m.content || ''] } : { type: 'user', text: m.content };
       this.session.setChatHistory(messages.map(toItem));
       await this.session.preloadPrompt('');
-      this.log('info', `Systemprompt vorgeladen (${Date.now() - t0} ms)`);
+      this.log('info', `${messages.length > 1 ? `Chat (${messages.length - 1} Nachrichten)` : 'Systemprompt'} vorgeladen (${Date.now() - t0} ms)`);
       return true;
     });
     this.queue = job.catch(() => {});
@@ -1066,8 +1070,11 @@ Nicht suchen bei: normalem Programmieren, Erklären von Grundlagen, Plaudern, Re
           await new Promise((r) => setTimeout(r, 8));
         }
       }
+      let tt = '';
       for (let i = 0; i < reply.length; i += 12) {
         onText(reply.slice(i, i + 12));
+        tt += reply.slice(i, i + 12);
+        if (isLooping(tt)) return { aborted: false, loop: true, tps: 0, tokens: 0 };
         await new Promise((r) => setTimeout(r, 5));
       }
       return { aborted: false, tps: 0, tokens: 0 };
@@ -1093,6 +1100,25 @@ Nicht suchen bei: normalem Programmieren, Erklären von Grundlagen, Plaudern, Re
     }
     let tokens = 0;
     let tFirst = 0;
+    // Eigener Abbruch-Schalter: bei Schleifen stoppen wir selbst
+    const ctl = new AbortController();
+    if (signal.aborted) ctl.abort();
+    else signal.addEventListener('abort', () => ctl.abort(), { once: true });
+    let tail = '';
+    let sinceCheck = 0;
+    let looped = false;
+    const watch = (t) => {
+      tail = (tail + t).slice(-4000);
+      sinceCheck += t.length;
+      if (sinceCheck > 150) {
+        sinceCheck = 0;
+        if (!looped && isLooping(tail)) {
+          looped = true;
+          this.log('warn', 'Die KI hat sich wiederholt – Antwort abgebrochen');
+          ctl.abort();
+        }
+      }
+    };
     // Denkende Modelle (Qwen3.6): erst nachdenken, dann antworten – Gedanken werden live angezeigt.
     // Bei festen Formaten (3D, JSON) wird nicht nachgedacht.
     const entry = this.loadedEntry();
@@ -1105,10 +1131,13 @@ Nicht suchen bei: normalem Programmieren, Erklären von Grundlagen, Plaudern, Re
       temperature,
       maxTokens: maxTokens || undefined,
       grammar,
-      signal,
+      signal: ctl.signal,
       stopOnAbortSignal: true,
       budgets: { thoughtTokens: thoughtBudget },
-      onTextChunk: (t) => onText(t),
+      onTextChunk: (t) => {
+        watch(t);
+        onText(t);
+      },
       onToken: (toks) => {
         if (!tFirst) tFirst = Date.now();
         tokens += toks.length;
@@ -1126,8 +1155,27 @@ Nicht suchen bei: normalem Programmieren, Erklären von Grundlagen, Plaudern, Re
     }
     await this.session.prompt(last.content, opts);
     const secs = tFirst ? (Date.now() - tFirst) / 1000 : 0;
-    return { aborted: signal.aborted, tps: secs > 0.2 ? tokens / secs : 0, tokens };
+    return { aborted: signal.aborted, loop: looped, tps: secs > 0.2 ? tokens / secs : 0, tokens };
   }
+}
+
+// Hängt die KI in einer Schleife fest? (dieselbe Zeile immer wieder – passiert kleinen Modellen manchmal)
+function isLooping(t) {
+  const lines = t.split('\n').slice(0, -1).slice(-30);
+  if (lines.length >= 30) {
+    const uniq = new Set(lines.map((l) => l.trim()));
+    if (uniq.size <= 2 && [...uniq].some((l) => l.length >= 8 && /[a-zäöüß]{3}/i.test(l))) return true;
+  }
+  const s = t.slice(-2000);
+  for (const n of [50, 80, 120]) {
+    if (s.length < n * 15) continue;
+    const chunk = s.slice(-n);
+    if (!/[a-zäöüß]{3}/i.test(chunk)) continue;
+    let count = 0;
+    for (let i = s.length - n; i >= 0 && s.slice(i, i + n) === chunk; i -= n) count++;
+    if (count >= 15) return true;
+  }
+  return false;
 }
 
 function friendly(err) {

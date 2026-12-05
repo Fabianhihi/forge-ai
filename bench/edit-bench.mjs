@@ -135,8 +135,13 @@ const sequence = context.getSequence({ tokenPredictor: new InputLookupTokenPredi
 const session = new LlamaChatSession({ contextSequence: sequence, autoDisposeSequence: false });
 console.log(`Modell geladen: ${path.basename(MODEL)} · Kontext ${context.contextSize} · Threads ${context.currentThreads ?? '?'} · Nachdenken ${THINK}`);
 
+const toItem = (m) => (m.role === 'system' ? { type: 'system', text: m.content } : m.role === 'user' ? { type: 'user', text: m.content } : { type: 'model', response: [m.content] });
 async function generate(messages, think) {
-  const toItem = (m) => (m.role === 'system' ? { type: 'system', text: m.content } : m.role === 'user' ? { type: 'user', text: m.content } : { type: 'model', response: [m.content] });
+  // Gemeinsamen Anfang (Systemprompt + Startprogramm) nur einmal einlesen: vorladen + Checkpoint
+  const tPre = Date.now();
+  session.setChatHistory(messages.slice(0, -1).map(toItem));
+  await session.preloadPrompt('');
+  if (sequence.needsCheckpoints) await sequence.takeCheckpoint();
   session.setChatHistory(messages.slice(0, -1).map(toItem));
   let tokens = 0;
   let thoughtTok = 0;
@@ -160,7 +165,7 @@ async function generate(messages, think) {
   const secs = (Date.now() - t0) / 1000;
   const genSecs = tFirst ? (Date.now() - tFirst) / 1000 : secs;
   thoughtTok = thought ? model.tokenize(thought).length : 0;
-  return { text, tokens, thoughtTok, secs, promptSecs: tFirst ? (tFirst - t0) / 1000 : 0, tps: genSecs > 0 ? tokens / genSecs : 0, thought };
+  return { text, tokens, thoughtTok, secs, preSecs: (t0 - tPre) / 1000, promptSecs: tFirst ? (tFirst - t0) / 1000 : 0, tps: genSecs > 0 ? tokens / genSecs : 0, thought };
 }
 
 async function runStep(messages, ask, file, { noEdits = false, think = THINK } = {}) {
@@ -219,7 +224,7 @@ for (const t of TASKS) {
   r.id = t.id;
   r.total = (Date.now() - t0) / 1000;
   results.push(r);
-  console.log(`\n=== ${t.id}: ${r.ok ? '✅' : '❌'} Format=${r.format} angewendet=${r.applied} Syntax=${r.syntax} geändert=${r.changed} Stellen=${r.stellen} (${r.how.join(',')}) · ${r.tokens} Token (${r.thoughtTok} Denken) in ${r.secs.toFixed(0)} s (Prompt ${r.promptSecs.toFixed(0)} s, ${r.tps.toFixed(1)} Tok/s)`);
+  console.log(`\n=== ${t.id}: ${r.ok ? '✅' : '❌'} Format=${r.format} angewendet=${r.applied} Syntax=${r.syntax} geändert=${r.changed} Stellen=${r.stellen} (${r.how.join(',')}) · ${r.tokens} Token (${r.thoughtTok} Denken) in ${r.secs.toFixed(0)} s (Vorladen ${r.preSecs.toFixed(0)} s, Prompt ${r.promptSecs.toFixed(0)} s, ${r.tps.toFixed(1)} Tok/s)`);
   if (r.failed.length) console.log('  Nicht gefunden:', JSON.stringify(r.failed));
   console.log('--- Antwort ---\n' + r.text + '\n---------------');
   fs.writeFileSync(OUT, JSON.stringify(results, null, 1));

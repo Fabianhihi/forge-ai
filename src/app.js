@@ -239,7 +239,7 @@ function onEngine(st) {
   }
   if (st.status === 'ready' && !wasReady) {
     const ab = BOTS[st.activeBot] ? st.activeBot : 'code';
-    forge.engine.preload([{ role: 'system', content: systemPromptFor(ab, S.settings.aiName, { web: S.settings.web }) }]).catch(() => {});
+    forge.engine.preload([{ role: 'system', content: systemPromptFor(ab, S.settings.aiName, { web: S.settings.web, edits: S.settings.editMode !== false }) }]).catch(() => {});
   }
 }
 
@@ -641,7 +641,7 @@ function fillAi(el, m, final, isLast) {
   }
   if (m.tool && m.tool.phase === 'error') html += `<div class="web-status err">🌐 Internet gerade nicht erreichbar – Antwort ohne Suche</div>`;
   if (m.content) {
-    RCTX = { n: 0, res: final ? editResultsFor(m) : null };
+    RCTX = { n: 0, res: final && hasEdits(m.content) ? editResultsFor(m) : null };
     try {
       html += `<div class="md ${final ? '' : 'cursor'}">${md.parse(m.content)}</div>`;
     } finally {
@@ -651,6 +651,7 @@ function fillAi(el, m, final, isLast) {
   else if (!final && m.tool && webText(m.tool)) html += `<div class="web-status"><span class="spinner"></span>${esc(webText(m.tool))}</div>`;
   else if (!final && m.waiting) html += `<div class="waiting"><span class="spinner"></span>${esc(waitingText(m))}</div>`;
   else if (!final) html += `<div class="typing"><i></i><i></i><i></i></div>`;
+  if (final && m.loop) html += `<div class="err-box">Die KI hat sich ständig wiederholt und wurde gestoppt. Klick auf „Neu generieren“ oder formulier die Frage etwas anders.</div>`;
   if (m.error) {
     html += `<div class="err-box">${esc(m.error.replace('NO_MODEL: ', ''))}<div><button class="btn sm" data-act="setup">KI-Modelle öffnen</button></div></div>`;
   }
@@ -752,6 +753,27 @@ function toPlain(m, it = null) {
   return { role: m.role, content: c };
 }
 
+// Während getippt wird: bisherigen Chat schon einlesen lassen (genau so, wie er beim Senden aussieht)
+let preloadKey = '';
+let preloadT = null;
+function schedulePreload() {
+  clearTimeout(preloadT);
+  preloadT = setTimeout(() => {
+    const conv = currentConv();
+    if (!conv || !conv.messages.length || S.busy || !S.engine || S.engine.status !== 'ready') return;
+    const bot = botOf(conv);
+    if (bot === 'design') return;
+    const lastM = conv.messages[conv.messages.length - 1];
+    const key = `${conv.id}|${conv.messages.length}|${(lastM.content || '').length}|${S.settings.editMode !== false}|${S.settings.web}`;
+    if (key === preloadKey) return;
+    preloadKey = key;
+    const tmp = { messages: [...conv.messages, { role: 'user', content: '' }, { role: 'assistant', content: '' }] };
+    const hist = historyFor(tmp, bot).slice(0, -1);
+    forge.engine.preload([{ role: 'system', content: systemPromptFor(bot, S.settings.aiName, { web: S.settings.web, edits: S.settings.editMode !== false }) }, ...hist], bot).catch(() => {});
+  }, 700);
+}
+$('#input').addEventListener('input', schedulePreload);
+
 // Verlauf für die KI: alte Datei-Versionen weglassen, bei Bedarf kürzen
 function historyFor(conv, bot) {
   const msgs = conv.messages.slice(0, -1);
@@ -775,7 +797,7 @@ function stopStream() {
 }
 
 let pendingImages = [];
-async function sendMessage(regenerate = false, preset = null) {
+async function sendMessage(regenerate = false, preset = null, opts = {}) {
   if (S.busy) return null;
   pendingImages = [];
   const input = $('#input');
@@ -857,7 +879,7 @@ async function sendMessage(regenerate = false, preset = null) {
   }
   const req = {
     messages: [{ role: 'system', content: systemPromptFor(bot, S.settings.aiName, { web: S.settings.web, edits: S.settings.editMode !== false }) }, ...msgs],
-    temperature: bot === 'chat' ? Math.max(0.6, +S.settings.temperature) : +S.settings.temperature,
+    temperature: (bot === 'chat' ? Math.max(0.6, +S.settings.temperature) : +S.settings.temperature) + (opts.hotter ? 0.2 : 0),
     bot,
     web: !!S.settings.web,
     // Automatische Reparaturen brauchen kaum Nachdenken – der Fehler steht ja schon da (spart viel Zeit)
@@ -891,6 +913,7 @@ async function sendMessage(regenerate = false, preset = null) {
       scheduleRender(el, ai);
     });
     if (res && res.aborted) ai.stopped = true;
+    if (res && res.loop) ai.loop = true;
     if (res && res.tps) ai.tps = S.lastTps = res.tps;
     ai.model = activeLabel();
   } catch (err) {
@@ -908,6 +931,15 @@ async function sendMessage(regenerate = false, preset = null) {
     saveConvs();
     if (nearBottom()) scrollBottom(true);
   }
+  // In einer Schleife hängen geblieben? Einmal automatisch neu schreiben lassen (etwas kreativer)
+  if (ai.loop) {
+    const um2 = conv.messages[conv.messages.length - 2];
+    if (um2 && um2.role === 'user' && !um2.loopRetried && currentConv() && currentConv().id === conv.id) {
+      um2.loopRetried = true;
+      toast('Die KI hat sich wiederholt – sie schreibt die Antwort neu …');
+      return sendMessage(true, null, { hotter: true });
+    }
+  }
   // Bestellte 3D-Modelle vom 3D-Designer bauen lassen
   if (!ai.error && !ai.stopped && ai.content && bot !== 'design' && /```forge-modell/i.test(ai.content)) await buildOrders(conv, ai, el);
   // Änderungsblöcke, die nicht gepasst haben: die KI schreibt die Datei dann komplett
@@ -920,6 +952,7 @@ async function sendMessage(regenerate = false, preset = null) {
     const fixed = await selfCheck(conv, ai, el, (preset && preset.checkRound) || 0);
     if (fixed) return fixed;
   }
+  schedulePreload(); // nächste Runde vorbereiten, solange du liest
   return { conv, ai, el };
 }
 
